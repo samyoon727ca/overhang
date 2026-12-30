@@ -1,0 +1,222 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { Browser } from 'playwright';
+import { captureTarget, launchIsolatedBrowser, startLocalStaticServer } from '../src/capture.js';
+import { isIgnoredRequest, validateLoopbackUrl } from '../src/env.js';
+import { runFreshTrial } from '../src/runner.js';
+
+function rawHttpStatus(port: number, rawRequestPath: string, method = 'GET'): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const sock = net.connect(port, '127.0.0.1', () => {
+      sock.write(`${method} ${rawRequestPath} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`);
+    });
+    let data = '';
+    sock.on('data', (chunk) => { data += chunk.toString('utf8'); });
+    sock.on('end', () => {
+      const m = /^HTTP\/1\.\d (\d{3})/.exec(data);
+      resolve(m?.[1] ? Number(m[1]) : 0);
+    });
+    sock.on('error', reject);
+  });
+}
+
+describe('local capture boundary and isolation (real Chromium, zero remote contact)', () => {
+  let browser: Browser;
+
+  beforeAll(async () => {
+    browser = await launchIsolatedBrowser();
+  }, 30_000);
+
+  afterAll(async () => {
+    await browser.close();
+  });
+
+  it('rejects remote URLs, unsupported schemes, credentials, ambiguous hosts, and off-loopback DNS', async () => {
+    const rejected = [
+      'https://example.com/',
+      'http://example.com/',
+      'http://93.184.216.34/',
+      'http://192.168.1.1/',
+      'https://127.0.0.1:8080/',
+      'file:///etc/passwd',
+      'ftp://127.0.0.1/index.html',
+      'javascript:alert(1)',
+      'ws://127.0.0.1:8080/',
+      'http://user:pass@127.0.0.1:8080/',
+      'http://user@127.0.0.1:8080/',
+      'http://@127.0.0.1:8080/',
+      'http://127.0.0.1:80@example.com/',
+      'http://0x7f000001/',
+      'http://2130706433/',
+      'http://0177.0.0.1/',
+      'http://127.1/',
+      'http://127.0.0.2/',
+      'http://0.0.0.0/',
+      'http://[::]/',
+      'http://[::ffff:127.0.0.1]/',
+      'http://[0:0:0:0:0:0:0:1]/',
+      'http://localhost./',
+      'http://evil.localhost/',
+      'http://127.0.0.1:0/',
+      'http://127.0.0.1:99999/',
+      'http://127.0.0.1/\r\nX-Injected: 1',
+    ];
+    for (const bad of rejected) {
+      await expect(validateLoopbackUrl(bad), bad).rejects.toThrow();
+      await expect(captureTarget(bad, { browser }), bad).rejects.toThrow();
+    }
+
+    await expect(
+      validateLoopbackUrl('http://localhost:5173/', async () => [{ address: '93.184.216.34', family: 4 }]),
+    ).rejects.toThrow(/Off-loopback/);
+    await expect(
+      validateLoopbackUrl('http://localhost:5173/', async () => [
+        { address: '127.0.0.1', family: 4 },
+        { address: '10.0.0.1', family: 4 },
+      ]),
+    ).rejects.toThrow(/Off-loopback/);
+
+    const okV4 = await validateLoopbackUrl('http://127.0.0.1:5173/settings');
+    expect(okV4.addresses).toEqual([{ address: '127.0.0.1', family: 4 }]);
+    const okV6 = await validateLoopbackUrl('http://[::1]:5173/settings');
+    expect(okV6.addresses).toEqual([{ address: '::1', family: 6 }]);
+    const okLocal = await validateLoopbackUrl('http://localhost:5173/settings', async () => [{ address: '127.0.0.1', family: 4 }]);
+    expect(okLocal.addresses).toEqual([{ address: '127.0.0.1', family: 4 }]);
+  });
+
+  it('rejects path traversal, encoded traversal, symlink escapes, and non-GET on static server', async () => {
+    const outer = fs.mkdtempSync(path.join(os.tmpdir(), 'overhang-trav-'));
+    const root = path.join(outer, 'docroot');
+    fs.mkdirSync(root, { recursive: true });
+    fs.writeFileSync(path.join(outer, 'secret.txt'), 'TOP_SECRET');
+    fs.writeFileSync(path.join(root, 'index.html'), '<!doctype html><p>ok</p>');
+    fs.symlinkSync(path.join(outer, 'secret.txt'), path.join(root, 'escape.txt'));
+
+    const srv = await startLocalStaticServer(root);
+    try {
+      expect(await rawHttpStatus(srv.port, '/index.html')).toBe(200);
+      expect(await rawHttpStatus(srv.port, '/../secret.txt')).toBe(403);
+      expect(await rawHttpStatus(srv.port, '/%2e%2e/secret.txt')).toBe(403);
+      expect(await rawHttpStatus(srv.port, '/%2E%2e%2fsecret.txt')).toBe(403);
+      expect(await rawHttpStatus(srv.port, '/sub/../../secret.txt')).toBe(403);
+      expect(await rawHttpStatus(srv.port, '/escape.txt')).toBe(403);
+      expect(await rawHttpStatus(srv.port, '/index.html', 'POST')).toBe(405);
+      expect(await rawHttpStatus(srv.port, '/missing.css')).toBe(404);
+    } finally {
+      await srv.close();
+      fs.rmSync(outer, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects off-loopback main-document redirects and blocks off-loopback subresource redirects without connecting', async () => {
+    const hits: string[] = [];
+    const srv = http.createServer((req, res) => {
+      hits.push(req.url ?? '');
+      if (req.url === '/redir-remote') { res.writeHead(302, { location: 'https://remote.invalid/evil' }).end(); return; }
+      if (req.url === '/redir-ambig') { res.writeHead(302, { location: ' http://0x7f000001/evil' }).end(); return; }
+      if (req.url === '/redir-bslash') { res.writeHead(302, { location: '\\\\remote.invalid/evil' }).end(); return; }
+      if (req.url === '/redir-cred') { res.writeHead(302, { location: 'http://user:pass@127.0.0.1/evil' }).end(); return; }
+      if (req.url === '/redir-local') { res.writeHead(302, { location: '/page.html' }).end(); return; }
+      if (req.url === '/redir-sub.css') { res.writeHead(302, { location: 'http://remote.invalid/off.css' }).end(); return; }
+      if (req.url === '/page.html') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end('<!doctype html><html><head><link rel="stylesheet" href="/redir-sub.css"></head><body style="margin:0"><div style="width:200px">hi</div></body></html>');
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+    const port = (srv.address() as net.AddressInfo).port;
+    try {
+      await expect(captureTarget(`http://127.0.0.1:${port}/redir-remote`, { browser })).rejects.toThrow(/Rejected URL/);
+      await expect(captureTarget(`http://127.0.0.1:${port}/redir-ambig`, { browser })).rejects.toThrow(/Rejected/);
+      await expect(captureTarget(`http://127.0.0.1:${port}/redir-bslash`, { browser })).rejects.toThrow(/Rejected/);
+      await expect(captureTarget(`http://127.0.0.1:${port}/redir-cred`, { browser })).rejects.toThrow(/Rejected/);
+
+      const archive = await captureTarget(`http://127.0.0.1:${port}/redir-local`, { browser });
+      expect(archive.entryPath).toBe('/page.html');
+      expect(archive.blocked.some((b) => b.url.endsWith('/redir-sub.css'))).toBe(true);
+    } finally {
+      await new Promise<void>((r) => { srv.closeAllConnections?.(); srv.close(() => r()); });
+    }
+  });
+
+  it('blocks external stylesheets and fonts, disables page JS, and ignores favicon/HMR consistently across capture and replay', async () => {
+    const serverHits: string[] = [];
+    const srv = http.createServer((req, res) => {
+      serverHits.push(req.url ?? '');
+      if (req.url === '/index.html') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html>
+          <html><head>
+            <link rel="stylesheet" href="https://remote.invalid/blocked.css">
+            <link rel="stylesheet" href="/@vite/client">
+            <link rel="stylesheet" href="/__webpack_hmr">
+            <link rel="stylesheet" href="/local.css">
+          </head><body>
+            <img src="/favicon.ico?v=1" alt="">
+            <div class="box">External font test</div>
+            <script>document.documentElement.setAttribute('data-js-ran', '1'); document.querySelector('.box').style.width = '999px';</script>
+          </body></html>`);
+        return;
+      }
+      if (req.url === '/local.css') {
+        res.writeHead(200, { 'content-type': 'text/css; charset=utf-8' });
+        res.end(`@font-face { font-family: BlockedRemoteFont; src: url("http://remote.invalid/font.woff2") format("woff2"); }
+          html, body { margin: 0; }
+          .box { width: 390px; font-family: BlockedRemoteFont, sans-serif; }`);
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+    const port = (srv.address() as net.AddressInfo).port;
+    try {
+      const archive = await captureTarget(`http://127.0.0.1:${port}/index.html`, { browser });
+      // External stylesheet & font were blocked and recorded without fetching
+      expect(archive.blocked.some((b) => b.url === 'https://remote.invalid/blocked.css')).toBe(true);
+      expect(archive.blocked.some((b) => b.url === 'http://remote.invalid/font.woff2')).toBe(true);
+      // Favicon and HMR endpoints were ignored and never even hit the local server
+      expect(isIgnoredRequest(new URL('http://127.0.0.1/favicon.ico'))).toBe(true);
+      expect(isIgnoredRequest(new URL('http://127.0.0.1/sockjs-node/info'))).toBe(true);
+      expect(isIgnoredRequest(new URL('http://127.0.0.1/app.1234.hot-update.json'))).toBe(true);
+      expect(archive.ignored).toContain('/favicon.ico?v=1');
+      expect(archive.ignored).toContain('/@vite/client');
+      expect(archive.ignored).toContain('/__webpack_hmr');
+      expect(serverHits).not.toContain('/favicon.ico?v=1');
+      expect(serverHits).not.toContain('/@vite/client');
+      expect(serverHits).not.toContain('/__webpack_hmr');
+
+      // Replay with server closed confirms JS is disabled and favicon/HMR are still ignored (not unexpected)
+      await new Promise<void>((r) => { srv.closeAllConnections?.(); srv.close(() => r()); });
+      const trial = await runFreshTrial(archive, { browser });
+      expect(trial.status).toBe('ok');
+      expect(trial.scrollWidth).toBe(390); // script that would set 999px did NOT run!
+      expect(trial.unexpectedRequests).toEqual([]);
+      expect(trial.ignoredRequests).toContain('/favicon.ico?v=1');
+      expect(trial.ignoredRequests).toContain('/@vite/client');
+      expect(trial.ignoredRequests).toContain('/__webpack_hmr');
+      expect(trial.blockedRequests.some((b) => b.url === 'https://remote.invalid/blocked.css')).toBe(true);
+    } finally {
+      await new Promise<void>((r) => { srv.closeAllConnections?.(); srv.close(() => r()); });
+    }
+  });
+
+  it('accepts validated localhost loopback URLs and captures end-to-end', async () => {
+    const srv = await startLocalStaticServer('fixtures/demo-settings');
+    try {
+      const archive = await captureTarget(`http://localhost:${srv.port}/index.html`, { browser });
+      expect(archive.entryPath).toBe('/index.html');
+      expect(archive.entries['/styles.css']).toBeDefined();
+      const trial = await runFreshTrial(archive, { browser });
+      expect(trial.status).toBe('ok');
+      expect(trial.scrollWidth).toBe(612);
+    } finally {
+      await srv.close();
+    }
+  });
+});
