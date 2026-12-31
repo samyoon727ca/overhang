@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -128,4 +129,22 @@ describe('faithful archived rendering in Chromium', () => {
       expect(completeTrial.scrollWidth).toBe(583);
     } finally { await address.close(); }
   }, 12_000);
+
+  it('runs demo, verify:demo, and scorecard headlessly under tsx without helper leaks', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'overhang-tsx-'));
+    const tsxCli = path.resolve('node_modules/tsx/dist/cli.mjs');
+    try {
+      fs.symlinkSync(path.resolve('fixtures'), path.join(tmp, 'fixtures'));
+      const run = (script: string) =>
+        execFileSync(process.execPath, [tsxCli, path.resolve(script)], { cwd: tmp, encoding: 'utf8', timeout: 25_000 });
+      expect(run('scripts/demo.ts')).toContain('original=612px -> T=448px -> B=612px -> T+B=390px');
+      expect(run('scripts/verify-demo.ts')).toContain('verify:demo OK (612 -> 448 -> 612 -> 390)');
+      const card = JSON.parse(run('scripts/scorecard.ts')) as { pass: boolean; widths: number[]; stability: string };
+      expect(card.pass).toBe(true);
+      expect(card.stability).toBe('stable');
+      expect(card.widths).toEqual([612, 448, 612, 390]);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
