@@ -5,7 +5,7 @@ import { captureTarget, launchIsolatedBrowser } from '../src/capture.js';
 import type { Archive, ArchiveEntry } from '../src/env.js';
 import { checkBaselineStability, compareSnapshots, runFreshTrial } from '../src/runner.js';
 
-describe('baseline stability and ESLint oracle import boundary', () => {
+describe('baseline stability', () => {
   let browser: Browser;
   let archive: Archive;
 
@@ -15,7 +15,7 @@ describe('baseline stability and ESLint oracle import boundary', () => {
   }, 30_000);
 
   afterAll(async () => {
-    await browser.close();
+    await browser?.close();
   });
 
   it('passes baseline stability (2 fresh baselines + no-op stylesheet cycle) on demo fixture', async () => {
@@ -28,18 +28,18 @@ describe('baseline stability and ESLint oracle import boundary', () => {
   }, 30_000);
 
   it('returns unstable when an unexpected replay request occurs', async () => {
-    const htmlEntry = archive.entries[archive.entryPath]!;
-    const mutatedHtml = htmlEntry.body.toString('utf8').replace('</head>', '<link rel="stylesheet" href="/unexpected-extra.css"></head>');
+    const htmlEntry = archive.entries[archive.entryOrigin + archive.entryPath]!;
+    const mutatedHtml = htmlEntry.body.toString('utf8').replace('</head>', '<link rel="stylesheet" href="/livereload-theme.css"></head>');
     const mutated: Archive = {
       ...archive,
       entries: {
         ...archive.entries,
-        [archive.entryPath]: { ...htmlEntry, body: Buffer.from(mutatedHtml, 'utf8') },
+        [archive.entryOrigin + archive.entryPath]: { ...htmlEntry, body: Buffer.from(mutatedHtml, 'utf8') },
       },
     };
     const trial = await runFreshTrial(mutated, { browser });
     expect(trial.status).toBe('unstable');
-    expect(trial.unexpectedRequests.some((u) => u.endsWith('/unexpected-extra.css'))).toBe(true);
+    expect(trial.unexpectedRequests.some((u) => u.endsWith('/livereload-theme.css'))).toBe(true);
 
     const stability = await checkBaselineStability(mutated, { browser });
     expect(stability.status).toBe('unstable');
@@ -47,11 +47,11 @@ describe('baseline stability and ESLint oracle import boundary', () => {
   });
 
   it('returns unstable on real Chromium coordinate drift (> 0.1 CSS px) between fresh baselines', async () => {
-    const cssEntry = archive.entries['/styles.css']!;
+    const cssEntry = archive.entries[archive.entryOrigin + '/styles.css']!;
     const origCss = cssEntry.body.toString('utf8');
     let reads = 0;
     const entries: Record<string, ArchiveEntry> = { ...archive.entries };
-    Object.defineProperty(entries, '/styles.css', {
+    Object.defineProperty(entries, archive.entryOrigin + '/styles.css', {
       enumerable: true,
       get: () => {
         reads++;
@@ -66,11 +66,11 @@ describe('baseline stability and ESLint oracle import boundary', () => {
   });
 
   it('returns unstable on real Chromium root width drift between fresh baselines', async () => {
-    const cssEntry = archive.entries['/styles.css']!;
+    const cssEntry = archive.entries[archive.entryOrigin + '/styles.css']!;
     const origCss = cssEntry.body.toString('utf8');
     let reads = 0;
     const entries: Record<string, ArchiveEntry> = { ...archive.entries };
-    Object.defineProperty(entries, '/styles.css', {
+    Object.defineProperty(entries, archive.entryOrigin + '/styles.css', {
       enumerable: true,
       get: () => {
         reads++;
@@ -103,6 +103,9 @@ describe('baseline stability and ESLint oracle import boundary', () => {
     expect(compareSnapshots(base, keyDrift, 0.1)).toMatch(/Structural identity drift/);
   });
 
+});
+
+describe('oracle module syntax', () => {
   it('forbids oracle/** from importing src/** via ESLint no-restricted-imports', async () => {
     const eslint = new ESLint();
     const bad1 = await eslint.lintText("import { sha256 } from '../src/env.js';\nexport const x = sha256('a');\n", { filePath: 'oracle/check.ts' });
@@ -114,5 +117,16 @@ describe('baseline stability and ESLint oracle import boundary', () => {
     expect(bad2[0]?.messages.some((m) => m.ruleId === 'no-restricted-imports')).toBe(true);
     expect(bad3[0]?.messages.some((m) => m.ruleId === 'no-restricted-imports')).toBe(true);
     expect(ok[0]?.messages).toEqual([]);
+  });
+
+  it.each([
+    ['oracle/check.cts', "import { sha256 } from '../src/env.js'; export const hash = sha256('a');", 'no-restricted-imports'],
+    ['oracle/check.cjs', "import('../src/env.js');", 'no-restricted-syntax'],
+    ['oracle/check.ts', "export const hash = import(`../src/env.js`);", 'no-restricted-syntax'],
+    ['oracle/check.ts', "export type Archive = import('../src/env.js').Archive;", 'no-restricted-syntax'],
+    ['oracle/check.cjs', "module.exports = require('../src/env.js');", 'no-restricted-syntax'],
+  ])('restricts %s using %s', async (filePath, input, rule) => {
+    const [result] = await new ESLint().lintText(input, { filePath });
+    expect(result?.messages.some(m => m.ruleId === rule)).toBe(true);
   });
 });

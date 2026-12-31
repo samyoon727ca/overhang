@@ -2,67 +2,68 @@ import { createHash } from 'node:crypto';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { OutgoingHttpHeaders } from 'node:http';
 
 export type Viewport = { width: number; height: number; dpr: number };
 export type BlockedRequest = { url: string; resourceType: string; reason: string };
 export type BoxSnap = { key: string; x: number; y: number; width: number; height: number };
-export type ArchiveEntry = { key: string; url: string; status: number; contentType: string; sha256: string; body: Buffer; csp?: string };
-export type Archive = { entryPath: string; entryOrigin: string; entries: Record<string, ArchiveEntry>; manifest: Record<string, string>; archiveSha256: string; blocked: BlockedRequest[]; ignored: string[] };
+export type Reply = { status: number; headers?: OutgoingHttpHeaders; body?: Buffer | string };
+export type ArchiveEntry = Reply & { sha256: string; body: Buffer };
+export type Archive = { entryPath: string; entryOrigin: string; entries: Record<string, ArchiveEntry>; archiveSha256: string; blocked: BlockedRequest[]; ignored: string[] };
 export type EnvRecord = { chromiumVersion: string; chromiumRevision: string; platform: string; arch: string; nodeVersion: string; viewport: Viewport; reducedMotion: 'reduce'; javaScriptEnabled: false; serviceWorkers: 'block'; animationsDisabled: true; fonts: string[]; envHash: string };
 export type TrialResult = { status: 'ok' | 'unstable'; reason?: string; scrollWidth: number; clientWidth: number; patchSha256: string; loadedPatchHref: string | null; loadedPatchSha256: string | null; patchIsFinalSheet: boolean; archiveSha256: string; env: EnvRecord; boxes: BoxSnap[]; unexpectedRequests: string[]; blockedRequests: BlockedRequest[]; ignoredRequests: string[] };
 export type StabilityResult = { status: 'stable' | 'unstable'; reason?: string; baseline: TrialResult; noopCycle?: TrialResult; secondBaseline?: TrialResult };
 export type LookupFn = (host: string) => Promise<Array<{ address: string; family: number }>>;
 
 export const DEFAULT_VIEWPORT: Viewport = { width: 390, height: 844, dpr: 1 };
-export const REPLAY_ORIGIN = 'http://127.0.0.1';
+export const REPLAY_ORIGIN = 'http://overhang.localhost';
 export const PATCH_PATH = '/__overhang_patch.css';
-const IGNORED_RE = /^\/(favicon\.ico|@vite\/client|__vite_ping|@react-refresh|__webpack_hmr|webpack-dev-server|sockjs-node(\/|$)|_next\/webpack-hmr|__hmr|livereload|browser-sync)|\.hot-update\.(json|js)$/;
-const ENV_STYLE = '<style data-overhang-env>*,*::before,*::after{transition-duration:0s!important;transition-delay:0s!important;animation-duration:0s!important;animation-delay:0s!important;}</style>';
+export const ENV_PATH = '/__overhang_env.css';
+export const ENV_CSS = '*,*::before,*::after{transition-property:none!important;animation-name:none!important}';
+const ignored = /^\/(?:favicon\.ico|@vite\/client|__vite_ping|@react-refresh|__webpack_hmr|_next\/webpack-hmr|__hmr|livereload(?:\.js)?)$|^\/(?:webpack-dev-server|sockjs-node|browser-sync)(?:\/|$)|\.[0-9a-f]+\.hot-update\.(?:json|js)$/;
+export const isIgnoredRequest = (url: URL) => ignored.test(url.pathname);
 export const sha256 = (data: string | Buffer): string => createHash('sha256').update(data).digest('hex');
-export const isIgnoredRequest = (url: URL): boolean => IGNORED_RE.test(url.pathname);
-
+export const injectPatchLink = (html: Buffer): Buffer =>
+  Buffer.concat([html, Buffer.from(`<link rel="stylesheet" href="${ENV_PATH}"><link rel="stylesheet" href="${PATCH_PATH}">`)]);
+export function redirectUrl(next: string, from: URL): string {
+  if (/[\\\r\n\t]/.test(next)) throw new Error('Rejected redirect');
+  return next.startsWith('//') ? 'http:' + next : /^[a-z][a-z\d+.-]*:/i.test(next) ? next : new URL(next, from).href;
+}
 export async function validateLoopbackUrl(raw: string, lookup: LookupFn = (h) => dns.lookup(h, { all: true })) {
-  const m = !/[\r\n\0]/.test(raw) ? /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#]+)(?:[/?#]|$)/.exec(raw) : null;
-  const hm = m?.[1]?.toLowerCase() === 'http' && m[2] && !m[2].includes('@') && !/[\s\\]/.test(m[2]) ? /^(\[::1\]|127\.0\.0\.1|localhost)(?::([1-9]\d{0,4}))?$/i.exec(m[2]) : null;
-  if (!hm?.[1] || (hm[2] && Number(hm[2]) > 65535)) throw new Error(`Rejected URL: ${raw}`);
+  const hm = !/[\r\n\t\0\\]/.test(raw) && /^http:\/\/(\[::1\]|127\.0\.0\.1|localhost)(?::([1-9]\d{0,4}))?(?:[/?#]|$)/i.exec(raw);
+  if (!hm || !hm[1] || (hm[2] && Number(hm[2]) > 65535)) throw new Error(`Rejected URL: ${raw}`);
   const url = new URL(raw);
-  if (url.protocol !== 'http:' || url.username || url.password) throw new Error(`Rejected URL: ${raw}`);
-  const host = hm[1].toLowerCase();
-  if (host === '127.0.0.1' || host === '[::1]') return { url, addresses: [{ address: host === '127.0.0.1' ? '127.0.0.1' : '::1', family: host === '127.0.0.1' ? 4 : 6 }] };
-  const addrs = await lookup('localhost');
-  if (!addrs.length || !addrs.every((a) => a.address === '127.0.0.1' || a.address === '::1')) throw new Error(`Off-loopback localhost: ${raw}`);
-  return { url, addresses: addrs };
+  const addresses = url.hostname === 'localhost' ? await lookup('localhost')
+    : [url.hostname === '[::1]' ? { address: '::1', family: 6 } : { address: '127.0.0.1', family: 4 }];
+  if (!addresses.length || !addresses.every(a => a.address === '127.0.0.1' || a.address === '::1')) throw new Error(`Off-loopback localhost: ${raw}`);
+  return { url, addresses };
 }
 export function confinePath(rootDir: string, rawPath: string): { ok: true; filePath: string } | { ok: false; status: number } {
   if (/[\0\\]|%(?:00|2e|2f|5c)/i.test(rawPath)) return { ok: false, status: 403 };
   let dec: string; try { dec = decodeURIComponent(rawPath); } catch { return { ok: false, status: 400 }; }
   if (/[\0\\]/.test(dec) || dec.split('/').some((s) => s === '..' || s === '.')) return { ok: false, status: 403 };
-  const root = fs.realpathSync(rootDir); const cand = path.resolve(root, dec.replace(/^\/+/, '') || 'index.html');
-  if (cand !== root && !cand.startsWith(root + path.sep)) return { ok: false, status: 403 };
-  let real: string; try { real = fs.realpathSync(cand); } catch { return { ok: false, status: 404 }; }
-  return (real === root || real.startsWith(root + path.sep)) && fs.statSync(real).isFile() ? { ok: true, filePath: real } : { ok: false, status: 403 };
+  const candidate = path.join(rootDir, dec.replace(/^\/+/, '') || 'index.html');
+  try { const filePath = fs.realpathSync(candidate); return filePath.startsWith(path.join(rootDir, path.sep)) && fs.statSync(filePath).isFile() ? { ok: true, filePath } : { ok: false, status: 403 }; } catch { return { ok: false, status: 404 }; }
 }
-export function injectPatchLink(html: string, href = PATCH_PATH, disableAnimations = true): string {
-  const base = disableAnimations ? (/<head\b[^>]*>/i.test(html) ? html.replace(/<head\b[^>]*>/i, `$&${ENV_STYLE}`) : `${ENV_STYLE}${html}`) : html;
-  const tag = `<link rel="stylesheet" href="${href}">`; const hi = base.search(/<\/head>/i);
-  if (hi !== -1 && !/<style\b|rel=["']?stylesheet/i.test(base.slice(hi))) return `${base.slice(0, hi)}${tag}${base.slice(hi)}`;
-  const bi = base.search(/<\/body>/i); return bi !== -1 ? `${base.slice(0, bi)}${tag}${base.slice(bi)}` : `${base}${tag}`;
-}
-export const archiveDigest = (entryPath: string, entries: Record<string, Pick<ArchiveEntry, 'status' | 'contentType' | 'sha256'>>): string =>
-  sha256(JSON.stringify([entryPath, Object.entries(entries).sort(([a], [b]) => a.localeCompare(b)).map(([k, e]) => [k, e.status, e.contentType, e.sha256])]));
+type Manifest = Omit<Archive, 'entries'> & { entries: Record<string, Omit<ArchiveEntry, 'body'>> };
+const digest = (archive: Omit<Manifest, 'archiveSha256'>) => sha256(serialize({ ...archive, archiveSha256: undefined }));
+const serialize = (archive: Partial<Manifest>, indent?: number): string => JSON.stringify(archive, (_, value) =>
+  value && typeof value === 'object' && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).filter(k => k !== 'body').sort().map(k => [k, value[k]])) : value, indent);
+export const sealArchive = (archive: Omit<Archive, 'archiveSha256'>): Archive => ({ ...archive, archiveSha256: digest(archive) });
 export function saveArchive(dir: string, archive: Archive): void {
   fs.mkdirSync(dir, { recursive: true });
-  const entries = Object.fromEntries(Object.entries(archive.entries).map(([k, { body, ...r }]) => { fs.writeFileSync(path.join(dir, `${r.sha256}.bin`), body); return [k, r]; }));
-  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({ ...archive, entries }, null, 2));
+  for (const { sha256, body } of Object.values(archive.entries)) fs.writeFileSync(path.join(dir, `${sha256}.bin`), body);
+  fs.writeFileSync(path.join(dir, 'manifest.json'), serialize(archive, 2));
 }
 export function loadArchive(dir: string): Archive {
-  const raw = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8')) as Omit<Archive, 'entries'> & { entries: Record<string, Omit<ArchiveEntry, 'body'>> };
-  const entries = Object.fromEntries(Object.entries(raw.entries).map(([k, m]) => {
-    if (!/^[0-9a-f]{64}$/.test(m.sha256)) throw new Error(`Invalid digest: ${k}`);
-    const body = fs.readFileSync(path.join(dir, `${m.sha256}.bin`));
-    if (sha256(body) !== m.sha256 || raw.manifest[k] !== m.sha256) throw new Error(`Digest mismatch: ${k}`);
-    return [k, { ...m, body }];
+  const raw = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8')) as Manifest & { archiveSha256: string };
+  if (digest(raw) !== raw.archiveSha256) throw new Error('Archive digest mismatch');
+  const entries = Object.fromEntries(Object.entries(raw.entries).map(([url, entry]) => {
+    if (!/^[0-9a-f]{64}$/.test(entry.sha256)) throw new Error(`Invalid digest: ${url}`);
+    const body = fs.readFileSync(path.join(dir, `${entry.sha256}.bin`));
+    if (sha256(body) !== entry.sha256) throw new Error(`Digest mismatch: ${url}`);
+    return [url, { ...entry, body }];
   }));
-  if (archiveDigest(raw.entryPath, entries) !== raw.archiveSha256) throw new Error('Archive digest mismatch');
   return { ...raw, entries };
 }

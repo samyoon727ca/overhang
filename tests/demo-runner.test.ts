@@ -21,13 +21,13 @@ describe('demo fixture and linked-patch runner (real Chromium)', () => {
   }, 30_000);
 
   afterAll(async () => {
-    await browser.close();
+    await browser?.close();
   });
 
   it('produces deterministic archiveSha256 across independent local captures', async () => {
     const second = await captureTarget('fixtures/demo-settings/index.html', { browser });
     expect(second.archiveSha256).toBe(archive.archiveSha256);
-    expect(second.manifest).toEqual(archive.manifest);
+    expect(second.entries).toEqual(archive.entries);
     expect(second.blocked).toEqual([]);
   });
 
@@ -161,7 +161,7 @@ describe('demo fixture and linked-patch runner (real Chromium)', () => {
       expect(replayed.scrollWidth).toBe(390);
 
       // Corrupt a blob and verify loadArchive rejects it
-      const firstSha = Object.values(loaded.manifest)[0]!;
+      const firstSha = Object.values(loaded.entries)[0]!.sha256;
       fs.writeFileSync(path.join(tmp, `${firstSha}.bin`), 'tampered');
       expect(() => loadArchive(tmp)).toThrow(/Digest mismatch/);
     } finally {

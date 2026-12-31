@@ -3,7 +3,7 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Browser } from 'playwright';
 import { captureTarget, launchIsolatedBrowser, startLocalStaticServer } from '../src/capture.js';
 import { isIgnoredRequest, validateLoopbackUrl } from '../src/env.js';
@@ -32,14 +32,33 @@ describe('local capture boundary and isolation (real Chromium, zero remote conta
   }, 30_000);
 
   afterAll(async () => {
-    await browser.close();
+    await browser?.close();
+  });
+
+  const outbound: string[] = [];
+  beforeEach(() => {
+    outbound.length = 0;
+    const connect = http.Agent.prototype.createConnection;
+    vi.spyOn(http.Agent.prototype, 'createConnection').mockImplementation(function (this: http.Agent, ...args) {
+      const options = args[0];
+      const host = typeof options === 'object' && options && 'host' in options ? String(options.host) : '';
+      if (!['127.0.0.1', '::1'].includes(host)) {
+        outbound.push(host);
+        throw new Error('Test transport refused non-loopback connection');
+      }
+      return Reflect.apply(connect, this, args);
+    });
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    expect(outbound).toEqual([]);
   });
 
   it('rejects remote URLs, unsupported schemes, credentials, ambiguous hosts, and off-loopback DNS', async () => {
     const rejected = [
-      'https://example.com/',
-      'http://example.com/',
-      'http://93.184.216.34/',
+      'https://remote.invalid/',
+      'http://remote.invalid/',
+      'http://192.0.2.10/',
       'http://192.168.1.1/',
       'https://127.0.0.1:8080/',
       'file:///etc/passwd',
@@ -49,7 +68,7 @@ describe('local capture boundary and isolation (real Chromium, zero remote conta
       'http://user:pass@127.0.0.1:8080/',
       'http://user@127.0.0.1:8080/',
       'http://@127.0.0.1:8080/',
-      'http://127.0.0.1:80@example.com/',
+      'http://127.0.0.1:80@remote.invalid/',
       'http://0x7f000001/',
       'http://2130706433/',
       'http://0177.0.0.1/',
@@ -71,7 +90,7 @@ describe('local capture boundary and isolation (real Chromium, zero remote conta
     }
 
     await expect(
-      validateLoopbackUrl('http://localhost:5173/', async () => [{ address: '93.184.216.34', family: 4 }]),
+      validateLoopbackUrl('http://localhost:5173/', async () => [{ address: '192.0.2.10', family: 4 }]),
     ).rejects.toThrow(/Off-loopback/);
     await expect(
       validateLoopbackUrl('http://localhost:5173/', async () => [
@@ -157,11 +176,16 @@ describe('local capture boundary and isolation (real Chromium, zero remote conta
             <link rel="stylesheet" href="/@vite/client">
             <link rel="stylesheet" href="/__webpack_hmr">
             <link rel="stylesheet" href="/local.css">
+            <link rel="stylesheet" href="/livereload-theme.css">
           </head><body>
             <img src="/favicon.ico?v=1" alt="">
             <div class="box">External font test</div>
             <script>document.documentElement.setAttribute('data-js-ran', '1'); document.querySelector('.box').style.width = '999px';</script>
           </body></html>`);
+        return;
+      }
+      if (req.url === '/livereload-theme.css') {
+        res.writeHead(200, { 'content-type': 'text/css' }).end('.box.box { width: 527px }');
         return;
       }
       if (req.url === '/local.css') {
@@ -184,6 +208,10 @@ describe('local capture boundary and isolation (real Chromium, zero remote conta
       expect(isIgnoredRequest(new URL('http://127.0.0.1/favicon.ico'))).toBe(true);
       expect(isIgnoredRequest(new URL('http://127.0.0.1/sockjs-node/info'))).toBe(true);
       expect(isIgnoredRequest(new URL('http://127.0.0.1/app.1234.hot-update.json'))).toBe(true);
+      for (const path of ['/livereload-theme.css', '/browser-sync-layout.css', '/favicon.ico.css', '/@vite/client.css']) {
+        expect(isIgnoredRequest(new URL(path, 'http://127.0.0.1'))).toBe(false);
+      }
+      expect(serverHits).toContain('/livereload-theme.css');
       expect(archive.ignored).toContain('/favicon.ico?v=1');
       expect(archive.ignored).toContain('/@vite/client');
       expect(archive.ignored).toContain('/__webpack_hmr');
@@ -194,8 +222,9 @@ describe('local capture boundary and isolation (real Chromium, zero remote conta
       // Replay with server closed confirms JS is disabled and favicon/HMR are still ignored (not unexpected)
       await new Promise<void>((r) => { srv.closeAllConnections?.(); srv.close(() => r()); });
       const trial = await runFreshTrial(archive, { browser });
-      expect(trial.status).toBe('ok');
-      expect(trial.scrollWidth).toBe(390); // script that would set 999px did NOT run!
+      expect(trial.status).toBe('unstable');
+      expect(trial.reason).toMatch(/Incomplete capture/);
+      expect(trial.scrollWidth).toBe(527); // script that would set 999px did NOT run!
       expect(trial.unexpectedRequests).toEqual([]);
       expect(trial.ignoredRequests).toContain('/favicon.ico?v=1');
       expect(trial.ignoredRequests).toContain('/@vite/client');
@@ -211,7 +240,7 @@ describe('local capture boundary and isolation (real Chromium, zero remote conta
     try {
       const archive = await captureTarget(`http://localhost:${srv.port}/index.html`, { browser });
       expect(archive.entryPath).toBe('/index.html');
-      expect(archive.entries['/styles.css']).toBeDefined();
+      expect(archive.entries[archive.entryOrigin + '/styles.css']).toBeDefined();
       const trial = await runFreshTrial(archive, { browser });
       expect(trial.status).toBe('ok');
       expect(trial.scrollWidth).toBe(612);

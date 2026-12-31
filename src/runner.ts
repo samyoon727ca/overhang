@@ -1,88 +1,95 @@
-import { chromium, type Browser, type Page } from 'playwright';
-import { newIsolatedContext, withBrowser } from './capture.js';
-import { DEFAULT_VIEWPORT, injectPatchLink, isIgnoredRequest, PATCH_PATH, REPLAY_ORIGIN, sha256, type Archive, type BlockedRequest, type BoxSnap, type EnvRecord, type StabilityResult, type TrialResult, type Viewport } from './env.js';
-
-type PageSnap = { scrollWidth: number; clientWidth: number; boxes: BoxSnap[]; fonts: string[]; patchIsFinalSheet: boolean };
+import { chromium, type Browser, type Page, type Response } from 'playwright';
+import { withBrowser, withRoutedPage } from './capture.js';
+import { DEFAULT_VIEWPORT, ENV_CSS, ENV_PATH, injectPatchLink, isIgnoredRequest, PATCH_PATH, sha256, type Archive, type BoxSnap, type EnvRecord, type StabilityResult, type TrialResult, type Viewport } from './env.js';
+type Geometry = Pick<TrialResult, 'scrollWidth' | 'clientWidth' | 'boxes'>;
 export function buildEnvRecord(browser: Browser, viewport: Viewport, fonts: string[]): EnvRecord {
-  const rev = /chromium(?:_headless_shell)?-(\d+)/.exec(chromium.executablePath())?.[1] ?? browser.version();
-  const base = { chromiumVersion: browser.version(), chromiumRevision: rev, platform: process.platform, arch: process.arch, nodeVersion: process.version, viewport, reducedMotion: 'reduce' as const, javaScriptEnabled: false as const, serviceWorkers: 'block' as const, animationsDisabled: true as const, fonts };
+  const chromiumRevision = /chromium-(\d+)/.exec(chromium.executablePath())?.[1] ?? browser.version();
+  const base = { chromiumVersion: browser.version(), chromiumRevision, platform: process.platform, arch: process.arch, nodeVersion: process.version, viewport, reducedMotion: 'reduce' as const, javaScriptEnabled: false as const, serviceWorkers: 'block' as const, animationsDisabled: true as const, fonts };
   return { ...base, envHash: sha256(JSON.stringify(base)) };
 }
-const readSnap = (page: Page): Promise<PageSnap> => page.evaluate(async (patchPath) => {
-  await document.fonts.ready;
-  const boxes: BoxSnap[] = []; const stack: Array<[Element, string]> = [[document.documentElement, 'html[0]']];
-  while (stack.length) {
-    const [el, key] = stack.pop()!;
-    if (el.hasAttribute('data-overhang-env') || (el.tagName === 'LINK' && (el.getAttribute('href') ?? '').startsWith(patchPath))) continue;
-    const r = el.getBoundingClientRect(); boxes.push({ key, x: r.x, y: r.y, width: r.width, height: r.height });
-    for (let i = el.childNodes.length - 1; i >= 0; i--) { const c = el.childNodes[i]; if (c?.nodeType === 1) stack.push([c as Element, `${key}/${(c as Element).tagName.toLowerCase()}[${i}]`]); }
+const readSnap = (page: Page) => page.evaluate(async ({ patch, env }) => {
+  await Promise.race([document.fonts.ready, new Promise(resolve => setTimeout(resolve, 100))]);
+  const boxes: BoxSnap[] = [];
+  const visit = (el: Element, key: string) => {
+    if (el.matches(`link[href="${env}"], link[href^="${patch}"]`)) return;
+    boxes.push({ key, ...el.getBoundingClientRect().toJSON() });
+    el.childNodes.forEach((node, i) => { if (node instanceof Element) visit(node, `${key}/${node.localName}[${i}]`); });
+  };
+  visit(document.documentElement, 'html[0]');
+  const sheets = Array.from(document.styleSheets), root = document.scrollingElement;
+  return { scrollWidth: root?.scrollWidth ?? -1, clientWidth: root?.clientWidth ?? -1, boxes, fontsReady: document.fonts.status === 'loaded',
+    patchIsFinalSheet: sheets.at(-1)?.ownerNode instanceof HTMLLinkElement && new URL(sheets.at(-1)!.href!).pathname === patch,
+    envLoaded: sheets.some(sheet => sheet.href && new URL(sheet.href).pathname === env) };
+}, { patch: PATCH_PATH, env: ENV_PATH });
+async function measureSettled(page: Page) {
+  let snap = await readSnap(page);
+  for (let samples = 0; samples < 4; samples++) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+    const next = await readSnap(page);
+    if (snap.fontsReady && next.fontsReady && !compareSnapshots(snap, next, 0)) return { snap: next, settled: true };
+    snap = next;
   }
-  const last = document.styleSheets[document.styleSheets.length - 1]?.ownerNode as HTMLLinkElement | undefined;
-  const patchIsFinalSheet = Boolean(last?.tagName === 'LINK' && last.rel.toLowerCase() === 'stylesheet' && last.sheet && new URL(last.href).pathname === patchPath);
-  const fonts = [...new Set([...document.fonts].filter((f) => f.status === 'loaded').map((f) => `${f.family}:${f.weight}:${f.style}`))].sort();
-  return { scrollWidth: document.documentElement.scrollWidth, clientWidth: document.documentElement.clientWidth, boxes, fonts, patchIsFinalSheet };
-}, PATCH_PATH);
-async function measureSettled(page: Page): Promise<PageSnap> {
-  let prev = await readSnap(page);
-  for (let i = 0; i < 4; i++) { await new Promise((r) => setTimeout(r, 20)); const next = await readSnap(page); if (prev.scrollWidth === next.scrollWidth && prev.clientWidth === next.clientWidth && JSON.stringify(prev.boxes) === JSON.stringify(next.boxes)) return next; prev = next; }
-  return prev;
+  return { snap, settled: false };
 }
-async function swapPatch(page: Page, href: string): Promise<void> {
-  const resp = page.waitForResponse((r) => new URL(r.url()).pathname === PATCH_PATH);
-  await page.evaluate((h) => { const l = document.querySelectorAll('link[rel="stylesheet"]'); l[l.length - 1]?.replaceWith(Object.assign(document.createElement('link'), { rel: 'stylesheet', href: h })); }, href);
-  await resp;
-  await page.waitForFunction((h) => { const l = document.querySelectorAll('link[rel="stylesheet"]'); const last = l[l.length - 1] as HTMLLinkElement | undefined; return Boolean(last?.sheet && last.getAttribute('href') === h); }, href, { polling: 10 });
+async function swapPatch(page: Page): Promise<boolean> {
+  const href = PATCH_PATH + '?noop';
+  await page.evaluate(({ old, href }) => document.querySelector(`link[href="${old}"]`)?.replaceWith(Object.assign(document.createElement('link'), { href, rel: 'stylesheet' })), { old: PATCH_PATH, href });
+  return page.waitForFunction(h => Boolean(document.querySelector<HTMLLinkElement>(`link[href="${h}"]`)?.sheet), href, { timeout: 750 }).then(() => true, () => false);
 }
-async function executeReplay(browser: Browser, archive: Archive, patchCss: string, viewport: Viewport, noop: boolean) {
-  const patchSha256 = sha256(patchCss); let currentPatch = patchCss;
-  const unexpected: string[] = []; const blocked: BlockedRequest[] = []; const ignored: string[] = [];
-  const knownBlocked = new Set(archive.blocked.map((b) => b.url));
-  let loadedPatchHref: string | null = null; let loadedPatchSha256: string | null = null; const reads: Promise<void>[] = [];
-  const ctx = await newIsolatedContext(browser, viewport);
-  try {
-    await ctx.routeWebSocket('**/*', (ws) => { unexpected.push(ws.url()); void ws.close(); });
-    await ctx.route('**/*', async (route) => {
-      const raw = route.request().url(); const u = new URL(raw); const same = u.origin === REPLAY_ORIGIN || u.origin === archive.entryOrigin;
-      if (same && u.pathname === PATCH_PATH) return route.fulfill({ status: 200, contentType: 'text/css; charset=utf-8', headers: { 'cache-control': 'no-store' }, body: currentPatch });
-      if (same && isIgnoredRequest(u)) { ignored.push(u.pathname + u.search); return route.fulfill({ status: 204, body: '' }); }
-      const key = same ? u.pathname + u.search : u.href; const entry = Object.hasOwn(archive.entries, key) ? archive.entries[key] : undefined;
-      if (entry) return route.fulfill({ status: entry.status, contentType: entry.contentType, body: key === archive.entryPath ? injectPatchLink(entry.body.toString('utf8')) : entry.body, ...(entry.csp ? { headers: { 'content-security-policy': entry.csp } } : {}) });
-      if (knownBlocked.has(raw)) blocked.push({ url: raw, resourceType: route.request().resourceType(), reason: 'Blocked external resource' }); else unexpected.push(raw);
-      return route.abort('blockedbyclient');
+async function replay(browser: Browser, archive: Archive, css: string, viewport: Viewport, cycle: boolean) {
+  const entryUrl = archive.entryOrigin + archive.entryPath, patchUrl = archive.entryOrigin + PATCH_PATH;
+  const unexpected = new Set<string>(), ignored: string[] = [], fonts = new Set<string>();
+  const known = new Set(archive.blocked.map(b => b.url)), missing = archive.blocked[0];
+  return withRoutedPage(browser, viewport, async raw => {
+    const url = new URL(raw), same = url.origin === archive.entryOrigin;
+    if (same && [PATCH_PATH, ENV_PATH].includes(url.pathname)) return { status: 200, headers: { 'content-type': 'text/css' }, body: url.pathname === PATCH_PATH ? css : ENV_CSS };
+    if (raw !== entryUrl && same && isIgnoredRequest(url)) { ignored.push(url.pathname + url.search); return { status: 204 }; }
+    const entry = archive.entries[raw];
+    if (entry) return raw === entryUrl ? { ...entry, body: injectPatchLink(entry.body) } : entry;
+    if (!known.has(raw)) unexpected.add(raw);
+  }, async page => {
+    let response: Response | undefined;
+    page.on('response', res => {
+      if (res.url().split('?')[0] === patchUrl) response = res;
+      else if (res.ok() && res.request().resourceType() === 'font') fonts.add(res.url());
     });
-    const page = await ctx.newPage();
-    page.on('response', (res) => { if (new URL(res.url()).pathname === PATCH_PATH) reads.push(res.body().then((b) => { loadedPatchHref = res.url(); loadedPatchSha256 = sha256(b); }).catch(() => undefined)); });
-    await page.goto(REPLAY_ORIGIN + archive.entryPath, { waitUntil: 'load' });
-    const build = async (): Promise<TrialResult> => {
-      await Promise.all(reads.splice(0)); const snap = await measureSettled(page);
-      const reason = unexpected.length ? `Unexpected replay request(s): ${unexpected.join(', ')}` : !snap.patchIsFinalSheet || loadedPatchSha256 !== patchSha256 ? 'Patch link verification failed' : undefined;
-      return { status: reason ? 'unstable' : 'ok', ...(reason ? { reason } : {}), scrollWidth: snap.scrollWidth, clientWidth: snap.clientWidth, patchSha256, loadedPatchHref, loadedPatchSha256, patchIsFinalSheet: snap.patchIsFinalSheet, archiveSha256: archive.archiveSha256, env: buildEnvRecord(browser, viewport, snap.fonts), boxes: snap.boxes, unexpectedRequests: [...unexpected], blockedRequests: [...blocked], ignoredRequests: [...ignored] };
+    page.on('requestfailed', req => {
+      const url = new URL(req.url());
+      if (!known.has(req.url()) && !(url.origin === archive.entryOrigin && (isIgnoredRequest(url) || [ENV_PATH, PATCH_PATH].includes(url.pathname)))) unexpected.add(req.url());
+    });
+    await page.goto(entryUrl, { timeout: 8000 });
+    const build = async (swapFailed = false): Promise<TrialResult> => {
+      const { snap, settled } = await measureSettled(page);
+      const patchSha256 = sha256(css), loadedPatchSha256 = await response?.body().then(sha256, () => null) ?? null;
+      const reason = unexpected.size ? `Unexpected replay request(s): ${[...unexpected].join(', ')}`
+        : missing ? `Incomplete capture: unavailable ${missing.resourceType} ${missing.url}`
+        : swapFailed || !snap.patchIsFinalSheet || loadedPatchSha256 !== patchSha256 ? 'Patch link verification failed'
+        : !snap.envLoaded ? 'Environment stylesheet unavailable' : !settled ? 'Layout did not settle' : snap.scrollWidth < 0 ? 'Root scrolling element unavailable' : undefined;
+      return { ...snap, status: reason ? 'unstable' : 'ok', reason, patchSha256, loadedPatchHref: response?.url() ?? null, loadedPatchSha256, archiveSha256: archive.archiveSha256,
+        env: buildEnvRecord(browser, viewport, [...fonts].sort()), unexpectedRequests: [...unexpected], blockedRequests: archive.blocked, ignoredRequests: [...ignored] };
     };
-    const trial = await build(); if (!noop) return { trial };
-    currentPatch = '/* overhang-noop-cycle */'; await swapPatch(page, `${PATCH_PATH}?v=1`); await Promise.all(reads.splice(0)); await measureSettled(page);
-    currentPatch = ''; await swapPatch(page, `${PATCH_PATH}?v=2`);
-    return { trial, noopCycle: await build() };
-  } finally { await ctx.close(); }
+    const trial = await build();
+    response = undefined;
+    return { trial, noopCycle: cycle && trial.status === 'ok' ? await build(!await swapPatch(page)) : undefined };
+  });
 }
-export const runFreshTrial = (archive: Archive, opts: { patchCss?: string; viewport?: Viewport; browser?: Browser } = {}): Promise<TrialResult> =>
-  withBrowser(opts.browser, async (b) => (await executeReplay(b, archive, opts.patchCss ?? '', opts.viewport ?? DEFAULT_VIEWPORT, false)).trial);
-export function compareSnapshots(a: TrialResult, b: TrialResult, tol = 0.1): string | null {
-  if (a.scrollWidth !== b.scrollWidth || a.clientWidth !== b.clientWidth) return `Root width drift: ${a.scrollWidth}x${a.clientWidth} vs ${b.scrollWidth}x${b.clientWidth}`;
-  if (a.boxes.length !== b.boxes.length) return `Structural count drift: ${a.boxes.length} vs ${b.boxes.length}`;
-  for (let i = 0; i < a.boxes.length; i++) {
-    const ba = a.boxes[i]!; const bb = b.boxes[i]!;
-    if (ba.key !== bb.key) return `Structural identity drift: ${ba.key} vs ${bb.key}`;
-    const d = Math.max(Math.abs(ba.x - bb.x), Math.abs(ba.y - bb.y), Math.abs(ba.width - bb.width), Math.abs(ba.height - bb.height));
-    if (d > tol) return `Coordinate drift on ${ba.key}: ${d.toFixed(3)}px > ${tol}px`;
+export const runFreshTrial = (archive: Archive, opts: { patchCss?: string; viewport?: Viewport; browser?: Browser } = {}) =>
+  withBrowser(opts.browser, async browser => (await replay(browser, archive, opts.patchCss ?? '', opts.viewport ?? DEFAULT_VIEWPORT, false)).trial);
+export function compareSnapshots(a: Geometry, b: Geometry, tolerance = 0.1): string | null {
+  if (a.scrollWidth !== b.scrollWidth || a.clientWidth !== b.clientWidth) return 'Root width drift';
+  if (a.boxes.length !== b.boxes.length) return 'Structural count drift';
+  for (const [i, box] of a.boxes.entries()) {
+    const other = b.boxes[i]!; if (box.key !== other.key) return 'Structural identity drift';
+    if (Math.max(...(['x', 'y', 'width', 'height'] as const).map(k => Math.abs(box[k] - other[k]))) > tolerance) return `Coordinate drift on ${box.key}`;
   }
   return null;
 }
 export const checkBaselineStability = (archive: Archive, opts: { viewport?: Viewport; browser?: Browser; tolerancePx?: number } = {}): Promise<StabilityResult> =>
-  withBrowser(opts.browser, async (b) => {
-    const vp = opts.viewport ?? DEFAULT_VIEWPORT; const tol = opts.tolerancePx ?? 0.1;
-    const { trial: baseline, noopCycle } = await executeReplay(b, archive, '', vp, true);
-    const { trial: secondBaseline } = await executeReplay(b, archive, '', vp, false);
-    for (const t of [baseline, noopCycle, secondBaseline]) if (t && t.status !== 'ok') return { status: 'unstable', reason: t.reason ?? 'Trial unstable', baseline, noopCycle, secondBaseline };
-    const drift = (noopCycle && compareSnapshots(baseline, noopCycle, tol)) || compareSnapshots(baseline, secondBaseline, tol);
-    return drift ? { status: 'unstable', reason: drift, baseline, noopCycle, secondBaseline } : { status: 'stable', baseline, noopCycle, secondBaseline };
+  withBrowser(opts.browser, async browser => {
+    const vp = opts.viewport ?? DEFAULT_VIEWPORT;
+    const { trial: baseline, noopCycle } = await replay(browser, archive, '', vp, true);
+    if (baseline.reason || noopCycle?.reason) return { status: 'unstable', reason: baseline.reason ?? noopCycle?.reason, baseline, noopCycle };
+    const secondBaseline = await runFreshTrial(archive, { browser, viewport: vp });
+    const reason = secondBaseline.reason ?? (noopCycle && compareSnapshots(baseline, noopCycle, opts.tolerancePx)) ?? compareSnapshots(baseline, secondBaseline, opts.tolerancePx);
+    return { status: reason ? 'unstable' : 'stable', reason: reason ?? undefined, baseline, noopCycle, secondBaseline };
   });
