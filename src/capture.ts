@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { chromium, type Browser, type Page } from 'playwright';
-import { confinePath, redirectUrl, DEFAULT_VIEWPORT, isIgnoredRequest, REPLAY_ORIGIN, sealArchive, sha256, validateLoopbackUrl, type Archive, type ArchiveEntry, type BlockedRequest, type LookupFn, type Reply, type Viewport } from './env.js';
+import { ambiguousSource, confinePath, redirectUrl, DEFAULT_VIEWPORT, isIgnoredRequest, REPLAY_ORIGIN, sealArchive, sha256, validateLoopbackUrl, type Archive, type ArchiveEntry, type BlockedRequest, type LookupFn, type Reply, type Viewport } from './env.js';
 const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf', '.otf': 'font/otf', '.ico': 'image/x-icon' };
 export const launchIsolatedBrowser = () => chromium.launch({ args: ['--dns-prefetch-disable', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE ::1'] });
 export const newIsolatedContext = (browser: Browser, vp: Viewport, proxy?: string) => browser.newContext({ viewport: { width: vp.width, height: vp.height }, deviceScaleFactor: vp.dpr, reducedMotion: 'reduce', javaScriptEnabled: false, serviceWorkers: 'block', ...(proxy && { proxy: { server: proxy, bypass: '<-loopback>' } }) });
@@ -22,8 +22,10 @@ export function startLocalStaticServer(rootDir: string) {
     if (req.method !== 'GET' && req.method !== 'HEAD') return void res.writeHead(405).end();
     const file = confinePath(root, (req.url ?? '/').split(/[?#]/, 1)[0] ?? '/');
     if (!file.ok) return void res.writeHead(file.status).end();
-    res.writeHead(200, { 'content-type': MIME[path.extname(file.filePath).toLowerCase()] ?? 'application/octet-stream' });
-    res.end(req.method === 'HEAD' ? undefined : fs.readFileSync(file.filePath));
+    try {
+      const bytes = req.method === 'HEAD' ? undefined : fs.readFileSync(file.filePath);
+      res.writeHead(200, { 'content-type': MIME[path.extname(file.filePath).toLowerCase()] ?? 'application/octet-stream' }).end(bytes);
+    } catch { res.writeHead(500).end(); }
   }));
 }
 // Browser redirects stay inside this proxy, including hops Playwright routes cannot intercept.
@@ -68,18 +70,20 @@ export async function captureTarget(target: string, opts: { browser?: Browser; v
   const start = file ? new URL('/' + encodeURIComponent(path.basename(target)), REPLAY_ORIGIN) : (await validateLoopbackUrl(target, opts.lookup)).url;
   const server = file ? await startLocalStaticServer(path.dirname(path.resolve(target))) : undefined;
   const entries: Record<string, ArchiveEntry> = {}, failures = new Map<string, string>(), blocked: BlockedRequest[] = [], ignored: string[] = [];
-  let origin = start.origin;
+  let origin = start.origin, unsafe = false;
   try {
     const final = await withBrowser(opts.browser, browser => withRoutedPage(browser, opts.viewport ?? DEFAULT_VIEWPORT, async (raw, signal, destination) => {
       const url = new URL(raw);
       if (destination === 'document') origin = url.origin;
       else if (url.origin === origin && isIgnoredRequest(url)) { ignored.push(url.pathname + url.search); return { status: 204 }; }
-      if (entries[raw]) return entries[raw];
       try {
+        if (unsafe) throw new Error('Ambiguous authored resource authority');
+        if (entries[raw]) return entries[raw];
         const reply = await fetchLocal(server && url.origin === REPLAY_ORIGIN ? server.url + url.pathname + url.search : raw, signal, opts.lookup);
+        if (!/^(?:identity)?$/i.test(reply.headers['content-encoding'] ?? '')) throw new Error('Compressed resources are unsupported');
         const next = reply.headers.location?.trim();
-        if ([301, 302, 303, 307, 308].includes(reply.status) && next)
-          await validateLoopbackUrl(redirectUrl(next, url), opts.lookup);
+        if ([301, 302, 303, 307, 308].includes(reply.status) && next) await validateLoopbackUrl(redirectUrl(next, url), opts.lookup);
+        else if (['document', 'iframe', 'style'].includes(destination ?? '') || /html|css|xml/i.test(reply.headers['content-type'] ?? '')) unsafe ||= ambiguousSource(reply.body);
         const headers = Object.fromEntries(replayHeaders.flatMap(name => reply.headers[name] === undefined ? [] : [[name, reply.headers[name]]]));
         return entries[raw] = { ...reply, headers, sha256: sha256(reply.body) };
       } catch (err) { failures.set(raw, String(err)); }
@@ -91,10 +95,9 @@ export async function captureTarget(target: string, opts: { browser?: Browser; v
       page.on('response', res => { if (res.status() >= 400) unavailable(res.url(), res.request().resourceType(), `HTTP ${res.status()}`); });
       const response = await page.goto(start.href, { timeout: 8000 }).catch(err => { throw new Error([...failures.values()].at(-1) ?? String(err)); });
       if (!response?.ok()) throw new Error(failures.get(response?.url() ?? start.href) ?? `Document capture failed: HTTP ${response?.status()}`);
-      if (!/^(?:identity)?$/i.test(response.headers()['content-encoding'] ?? '')) throw new Error('Compressed documents are unsupported');
       await page.waitForFunction(() => { document.body?.getBoundingClientRect(); return document.fonts.ready; }, undefined, { timeout: 2000 });
-      return new URL(response.url());
+      return new URL(page.url());
     }));
-    return sealArchive({ entryPath: final.pathname + final.search, entryOrigin: final.origin, entries, blocked, ignored });
+    return sealArchive({ entryPath: final.pathname + final.search, fragment: final.hash, entryOrigin: final.origin, entries, blocked, ignored });
   } finally { await server?.close(); }
 }

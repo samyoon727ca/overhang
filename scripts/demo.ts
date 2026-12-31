@@ -12,7 +12,7 @@ export const DEMO_STATES = [
 type DemoSummary = { fixture: string; archiveSha256: string; env: EnvRecord; stability: string; wallTimeMs: number; states: Array<TrialResult & { id: string }> };
 export const readDemoSummary = (): DemoSummary => JSON.parse(fs.readFileSync(`${DEMO_DIR}/demo-summary.json`, 'utf8')) as DemoSummary;
 export const assertDemoTrial = (id: string, expectedWidth: number, css: string, t: Pick<TrialResult, 'status' | 'scrollWidth' | 'patchIsFinalSheet' | 'loadedPatchSha256'>): void => { if (t.status !== 'ok' || t.scrollWidth !== expectedWidth || !t.patchIsFinalSheet || t.loadedPatchSha256 !== sha256(css)) throw new Error(`Demo check failed for ${id}: status=${t.status} width=${t.scrollWidth}`); };
-if (import.meta.main) {
+if (process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fs.realpathSync(import.meta.filename)) {
   const started = Date.now(); await withBrowser(undefined, async (browser) => {
     const archive = await captureTarget('fixtures/demo-settings/index.html', { browser }); saveArchive(`${DEMO_DIR}/recording`, archive);
     const stability = await checkBaselineStability(archive, { browser }); if (stability.status !== 'stable') throw new Error(`Demo baseline unstable: ${stability.reason}`);

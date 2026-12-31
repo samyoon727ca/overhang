@@ -6,7 +6,7 @@ import path from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Browser } from 'playwright';
 import { captureTarget, launchIsolatedBrowser, startLocalStaticServer } from '../src/capture.js';
-import { isIgnoredRequest, validateLoopbackUrl } from '../src/env.js';
+import { ambiguousSource, isIgnoredRequest, validateLoopbackUrl } from '../src/env.js';
 import { runFreshTrial } from '../src/runner.js';
 
 function rawHttpStatus(port: number, rawRequestPath: string, method = 'GET'): Promise<number> {
@@ -23,6 +23,36 @@ function rawHttpStatus(port: number, rawRequestPath: string, method = 'GET'): Pr
     sock.on('error', reject);
   });
 }
+
+describe('authority checks before browser URL normalization', () => {
+  it.each([
+    'http://127.1:5173',
+    '//0177.0.0.1',
+    'http://[0:0:0:0:0:0:0:1]',
+    'http://%31%32%37.0.0.1',
+    'http://@localhost',
+    'http://user:pass@127.0.0.1',
+    'http://127&#46;1',
+    'http:&sol;&sol;127.1',
+    'http&colon;//127.1',
+    'http:/&#10;/127.1:5173',
+    'http:/&NewLine;/127.1:5173',
+    String.raw`http:/\a /127.1:5173`,
+    'http:/127.1:5173',
+    'http:127.1:5173',
+    String.raw`http:\2f \2f 127.1`,
+    String.raw`http:\\127.1`,
+  ])('flags %s in HTML and CSS', authority => {
+    expect(ambiguousSource(Buffer.from(`<link rel=stylesheet href="${authority}/style.css">`))).toBe(true);
+    expect(ambiguousSource(Buffer.from(`@import "${authority}/theme.css";`))).toBe(true);
+  });
+
+  it('allows ordinary local references through to the destination validator', () => {
+    expect(ambiguousSource(Buffer.from(`<link href="//localhost:5100/styles.css">
+      <link href="http://[::1]/styles.css"><img src="http://127.0.0.1/img.png"><p>&#100;</p>
+      <style>.br::after{content:"\\a";}</style>`))).toBe(false);
+  });
+});
 
 describe('local capture boundary and isolation (real Chromium, zero remote contact)', () => {
   let browser: Browser;
@@ -234,6 +264,113 @@ describe('local capture boundary and isolation (real Chromium, zero remote conta
       await new Promise<void>((r) => { srv.closeAllConnections?.(); srv.close(() => r()); });
     }
   });
+
+  it('handles a file disappearing between validation and read as a recorded HTTP failure', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'overhang-disappear-'));
+    const css = path.join(fs.realpathSync(root), 'missing.css');
+    fs.writeFileSync(path.join(root, 'index.html'), '<!doctype html><link rel=stylesheet href="missing.css"><div>test</div>');
+    fs.writeFileSync(css, 'div{width:612px}');
+    const read = fs.readFileSync;
+    const spy = vi.spyOn(fs, 'readFileSync').mockImplementation((file, options) => {
+      if (file === css && fs.existsSync(css)) fs.unlinkSync(css);
+      return read(file, options);
+    });
+    try {
+      const archive = await captureTarget(path.join(root, 'index.html'), { browser });
+      expect(archive.blocked).toContainEqual(expect.objectContaining({ url: archive.entryOrigin + '/missing.css', reason: 'HTTP 500' }));
+      expect((await runFreshTrial(archive, { browser })).status).toBe('unstable');
+    } finally {
+      spy.mockRestore();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['http://127.1', '//2130706433', 'http://0x7f000001', 'http://127&#46;1', 'http:/&#10;/127.1', 'http://user:pass@127.0.0.1'])(
+    'does not deliver a stylesheet request authored with %s to the normalized host', async authority => {
+      const hits: string[] = [];
+      const srv = http.createServer((req, res) => {
+        hits.push(req.url!);
+        const href = `${authority}:${(srv.address() as net.AddressInfo).port}/ambiguous.css`;
+        if (req.url === '/') return res.writeHead(200, { 'content-type': 'text/html' }).end(`<!doctype html><link rel=stylesheet href="${href}"><p>test`);
+        res.writeHead(200, { 'content-type': 'text/css' }).end('p{width:612px}');
+      });
+      await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', resolve));
+      try {
+        const archive = await captureTarget(`http://127.0.0.1:${(srv.address() as net.AddressInfo).port}/`, { browser });
+        expect(hits).toEqual(['/']);
+        if (!authority.includes('@')) expect(archive.blocked.some(b => b.url.endsWith('/ambiguous.css'))).toBe(true);
+      } finally { await new Promise<void>(resolve => srv.close(() => resolve())); }
+    },
+  );
+
+  it('validates CSS imports before Chromium can canonicalize their hosts', async () => {
+    const hits: string[] = [];
+    const srv = http.createServer((req, res) => {
+      hits.push(req.url!);
+      if (req.url === '/') return res.writeHead(200, { 'content-type': 'text/html' }).end('<!doctype html><link rel=stylesheet href="/style.css">');
+      res.writeHead(200, { 'content-type': 'text/css' }).end(`@import "http:/\\a /127.1:${(srv.address() as net.AddressInfo).port}/nested.css";`);
+    });
+    await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', resolve));
+    try {
+      const archive = await captureTarget(`http://127.0.0.1:${(srv.address() as net.AddressInfo).port}/`, { browser });
+      expect(hits).toEqual(['/', '/style.css']);
+      expect(archive.blocked.some(b => b.url.endsWith('/nested.css'))).toBe(true);
+    } finally { await new Promise<void>(resolve => srv.close(() => resolve())); }
+  });
+
+  it('rejects HTTPS CONNECT without a TLS or direct connection to the destination', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'overhang-tunnel-'));
+    let attempts = 0;
+    const destination = net.createServer(socket => {
+      attempts++;
+      socket.destroy();
+    });
+    await new Promise<void>(resolve => destination.listen(0, '127.0.0.1', resolve));
+    try {
+      const href = `https://127.0.0.1:${(destination.address() as net.AddressInfo).port}/style.css`;
+      const file = path.join(root, 'index.html');
+      fs.writeFileSync(file, `<!doctype html><link rel=stylesheet href="${href}"><p>Content`);
+      const archive = await captureTarget(file, { browser });
+      expect(archive.blocked).toContainEqual(expect.objectContaining({ url: href, reason: expect.stringMatching(/TUNNEL_CONNECTION_FAILED/) }));
+      expect((await runFreshTrial(archive, { browser })).status).toBe('unstable');
+      expect(attempts).toBe(0);
+    } finally {
+      await new Promise<void>(resolve => destination.close(() => resolve()));
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('archives styles and fonts under development server directories and reports missing replay assets', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'overhang-hmr-'));
+    const files = {
+      '/browser-sync/layout.css': 'body{margin:0} div{width:600px}',
+      '/webpack-dev-server/grid.css': 'div{padding-right:12px;font-family:Fixture} @font-face{font-family:Fixture;src:url("/sockjs-node/font.woff2")}',
+      '/sockjs-node/font.woff2': 'synthetic font bytes',
+    };
+    try {
+      for (const [name, data] of Object.entries(files)) {
+        fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+        fs.writeFileSync(path.join(root, name), data);
+      }
+      const html = path.join(root, 'index.html');
+      fs.writeFileSync(html, `<!doctype html><link rel=stylesheet href="/browser-sync/layout.css">
+        <link rel=stylesheet href="/webpack-dev-server/grid.css"><div>Content</div>`);
+      const archive = await captureTarget(html, { browser });
+      const trial = await runFreshTrial(archive, { browser });
+      expect(trial.scrollWidth).toBe(612);
+      for (const [name, data] of Object.entries(files)) {
+        const url = archive.entryOrigin + name;
+        expect(archive.entries[url]?.body.toString()).toBe(data);
+        expect(archive.ignored).not.toContain(name);
+        expect(trial.ignoredRequests).not.toContain(name);
+        const entries = { ...archive.entries };
+        delete entries[url];
+        const missing = await runFreshTrial({ ...archive, entries }, { browser });
+        expect(missing.status).toBe('unstable');
+        expect(missing.unexpectedRequests).toContain(url);
+      }
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  }, 15_000);
 
   it('accepts validated localhost loopback URLs and captures end-to-end', async () => {
     const srv = await startLocalStaticServer('fixtures/demo-settings');

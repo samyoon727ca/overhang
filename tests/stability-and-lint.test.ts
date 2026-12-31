@@ -124,6 +124,13 @@ describe('oracle module syntax', () => {
     ['oracle/check.cjs', "import('../src/env.js');", 'no-restricted-syntax'],
     ['oracle/check.ts', "export const hash = import(`../src/env.js`);", 'no-restricted-syntax'],
     ['oracle/check.ts', "export type Archive = import('../src/env.js').Archive;", 'no-restricted-syntax'],
+    ['oracle/check.cjs', "module.exports = module.require('../src/env.ts');", 'no-restricted-syntax'],
+    ['oracle/check.cjs', "module.exports = module['require']('../src/env.ts');", 'no-restricted-syntax'],
+    ['oracle/check.cjs', "module.exports = module[`require`]('../src/env.ts');", 'no-restricted-syntax'],
+    ['oracle/check.mjs', "import {createRequire as load} from 'node:module'; const read = load(import.meta.url); read('../src/env.ts');", 'no-restricted-imports'],
+    ['oracle/check.mjs', "import Loader from 'module'; Loader.createRequire(import.meta.url)('../src/env.ts');", 'no-restricted-imports'],
+    ['oracle/check.cjs', "const load = process.getBuiltinModule('module').createRequire(__filename); load('../src/env.ts');", 'no-restricted-syntax'],
+    ['oracle/check.cjs', "const load = process[`getBuiltinModule`]('module');", 'no-restricted-syntax'],
     ['oracle/check.cjs', "module.exports = require('../src/env.js');", 'no-restricted-syntax'],
   ])('restricts %s using %s', async (filePath, input, rule) => {
     const [result] = await new ESLint().lintText(input, { filePath });

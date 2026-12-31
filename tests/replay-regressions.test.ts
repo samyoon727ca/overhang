@@ -72,6 +72,111 @@ describe('faithful archived rendering in Chromium', () => {
     }
   });
 
+  it.each([
+    ['head style', `<!doctype html><title>literal &lt;/head&gt;</title><!-- </head> --><style>body{margin:0} body > div:last-child { width:612px }</style><body><div>Content</div></body></html>`],
+    ['body style', `<!doctype html><head><title>Body style</title></head><body><style>body{margin:0} body > div:last-child { width:612px }</style><div>Content</div></body></html>`],
+  ])('preserves the original body last child and final author stylesheet order (%s)', async (_name, html) => {
+    const address = await serve((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html' }).end(html);
+    });
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, javaScriptEnabled: false });
+    try {
+      await page.goto(address.origin);
+      const original = await page.evaluate(() => document.documentElement.scrollWidth);
+      expect(original).toBe(612);
+      const archive = await captureTarget(address.origin, { browser });
+      const baseline = await checkBaselineStability(archive, { browser });
+      expect(baseline.status, baseline.reason).toBe('stable');
+      expect(baseline.baseline.scrollWidth).toBe(original);
+      expect(baseline.baseline.patchIsFinalSheet).toBe(true);
+      const patched = await runFreshTrial(archive, { browser, patchCss: 'body > div:last-child { width:400px }' });
+      expect(patched.status, patched.reason).toBe('ok');
+      expect(patched.patchIsFinalSheet).toBe(true);
+      expect(patched.scrollWidth).toBe(400);
+    } finally {
+      await page.close();
+      await address.close();
+    }
+  });
+
+  it('seals the final navigation fragment separately and restores :target offline', async () => {
+    const address = await serve((req, res) => {
+      if (req.url === '/redirect') return res.writeHead(302, { location: '/settings#wide' }).end();
+      res.writeHead(200, { 'content-type': 'text/html' }).end(`<!doctype html>
+        <style>body{margin:0} #wide:target{width:612px}</style><div id="wide">Content</div>`);
+    });
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'overhang-target-'));
+    try {
+      const plain = await captureTarget(address.origin + '/settings', { browser });
+      const wide = await captureTarget(address.origin + '/settings#wide', { browser });
+      const redirected = await captureTarget(address.origin + '/redirect#old', { browser });
+      await address.close();
+      expect(wide.entries).toEqual(plain.entries);
+      expect(wide.archiveSha256).not.toBe(plain.archiveSha256);
+      expect(redirected.fragment).toBe('#wide');
+      expect(redirected.entryPath).toBe('/settings');
+      saveArchive(tmp, redirected);
+      const trial = await runFreshTrial(loadArchive(tmp), { browser });
+      expect(trial.status, trial.reason).toBe('ok');
+      expect(trial.scrollWidth).toBe(612);
+      expect((await runFreshTrial(plain, { browser })).scrollWidth).toBe(390);
+      const manifest = path.join(tmp, 'manifest.json');
+      fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replace('"#wide"', '"#old"'));
+      expect(() => loadArchive(tmp)).toThrow(/Archive digest mismatch/);
+    } finally {
+      await address.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['/__overhang_env.css', '/__overhang_patch.css', '/__overhang_patch.css?noop'])(
+    'abstains without overwriting the authored sheet at %s', async (href) => {
+      const address = await serve((req, res) => {
+        if (req.url === href) return res.writeHead(200, { 'content-type': 'text/css' }).end('body{margin:0;width:612px}');
+        res.writeHead(200, { 'content-type': 'text/html' }).end(`<!doctype html><link rel="stylesheet" href="${href}"><body>Content`);
+      });
+      try {
+        const archive = await captureTarget(address.origin, { browser });
+        const result = await checkBaselineStability(archive, { browser });
+        expect(result.status).toBe('unstable');
+        expect(result.reason).toContain('Reserved stylesheet URL collision');
+        expect(result.baseline.scrollWidth).toBe(612);
+        expect(result.baseline.loadedPatchHref).toBeNull();
+        expect(result.noopCycle).toBeUndefined();
+      } finally { await address.close(); }
+    },
+  );
+
+  it.each([
+    ['important stepped animation', '<style>@keyframes wide{from{width:390px}to{width:612px}} #box{animation:wide 10s steps(1,end) infinite!important}</style><div id=box>Content</div>'],
+    ['inline important stepped animation', '<style>@keyframes wide{from{width:390px}to{width:612px}}</style><div id=box style="animation:wide 10s steps(1,end) infinite!important">Content</div>'],
+    ['important transition', '<style>#box{transition:width 10s!important}</style><div id=box>Content</div>'],
+    ['important pseudo transition', '<style>#box::before{content:"";display:block;transition:width 10s!important}</style><div id=box>Content</div>'],
+  ])('abstains on important motion declarations that survive suppression (%s)', async (_label, snippet) => {
+    const address = await serve((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html' }).end(`<!doctype html>${snippet}`);
+    });
+    try {
+      const result = await checkBaselineStability(await captureTarget(address.origin, { browser }), { browser });
+      expect(result.status).toBe('unstable');
+      expect(result.reason).toMatch(/Animations or transitions active/);
+      expect(result.baseline.env.animationsDisabled).toBe(false);
+    } finally { await address.close(); }
+  });
+
+  it('suppresses ordinary author animations and transitions cleanly', async () => {
+    const address = await serve((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html' }).end(`<!doctype html>
+        <style>@keyframes wide{from{width:390px}to{width:612px}} #box{animation:wide 10s steps(1,end) infinite;transition:width 10s}</style>
+        <div id=box>Content</div>`);
+    });
+    try {
+      const result = await checkBaselineStability(await captureTarget(address.origin, { browser }), { browser });
+      expect(result.status, result.reason).toBe('stable');
+      expect(result.baseline.env.animationsDisabled).toBe(true);
+    } finally { await address.close(); }
+  });
+
   it('abstains promptly when CSP blocks the initial patch link', async () => {
     const address = await serve((_req, res) => {
       res.writeHead(200, { 'content-type': 'text/html', 'content-security-policy': "style-src 'none'" });
@@ -130,19 +235,26 @@ describe('faithful archived rendering in Chromium', () => {
     } finally { await address.close(); }
   }, 12_000);
 
-  it('runs demo, verify:demo, and scorecard headlessly under tsx without helper leaks', () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'overhang-tsx-'));
+  it('runs all demo scripts under tsx (including via symlink) and leaves no surviving Chromium profiles', async () => {
+    const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'overhang-tsx-')));
     const tsxCli = path.resolve('node_modules/tsx/dist/cli.mjs');
     try {
       fs.symlinkSync(path.resolve('fixtures'), path.join(tmp, 'fixtures'));
+      const demoLink = path.join(tmp, 'demo-link.ts');
+      fs.symlinkSync(path.resolve('scripts/demo.ts'), demoLink);
       const run = (script: string) =>
-        execFileSync(process.execPath, [tsxCli, path.resolve(script)], { cwd: tmp, encoding: 'utf8', timeout: 25_000 });
-      expect(run('scripts/demo.ts')).toContain('original=612px -> T=448px -> B=612px -> T+B=390px');
-      expect(run('scripts/verify-demo.ts')).toContain('verify:demo OK (612 -> 448 -> 612 -> 390)');
-      const card = JSON.parse(run('scripts/scorecard.ts')) as { pass: boolean; widths: number[]; stability: string };
+        execFileSync(process.execPath, [tsxCli, script], { cwd: tmp, env: process.platform !== 'win32' ? { ...process.env, TMPDIR: tmp } : process.env, encoding: 'utf8', timeout: 25_000 });
+      expect(run(demoLink)).toContain('original=612px -> T=448px -> B=612px -> T+B=390px');
+      expect(run(path.resolve('scripts/verify-demo.ts'))).toContain('verify:demo OK (612 -> 448 -> 612 -> 390)');
+      const card = JSON.parse(run(path.resolve('scripts/scorecard.ts'))) as { pass: boolean; widths: number[]; stability: string };
       expect(card.pass).toBe(true);
       expect(card.stability).toBe('stable');
       expect(card.widths).toEqual([612, 448, 612, 390]);
+      if (process.platform !== 'win32') {
+        // Include detached Chromium children by matching this run's unique user data directory.
+        await expect.poll(() => execFileSync('ps', ['-eww', '-o', 'args='], { encoding: 'utf8' })
+          .split('\n').filter(line => line.includes(tmp + '/playwright_chromiumdev_profile-'))).toEqual([]);
+      }
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
