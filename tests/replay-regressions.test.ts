@@ -73,9 +73,11 @@ describe('faithful archived rendering in Chromium', () => {
   });
 
   it.each([
-    ['head style', `<!doctype html><title>literal &lt;/head&gt;</title><!-- </head> --><style>body{margin:0} body > div:last-child { width:612px }</style><body><div>Content</div></body></html>`],
-    ['body style', `<!doctype html><head><title>Body style</title></head><body><style>body{margin:0} body > div:last-child { width:612px }</style><div>Content</div></body></html>`],
-  ])('preserves the original body last child and final author stylesheet order (%s)', async (_name, html) => {
+    ['head style', `<!doctype html><title>literal &lt;/head&gt;</title><!-- </head> --><style>body{margin:0} body > div:last-child { width:612px }</style><body><div>Content</div></body></html>`, 'body > div:last-child { width:400px }', 400],
+    ['body style', `<!doctype html><head><title>Body style</title></head><body><style>body{margin:0} body > div:last-child { width:612px }</style><div>Content</div></body></html>`, 'body > div:last-child { width:400px }', 400],
+    ['body:last-child', `<!doctype html><head><title>Body last-child</title></head><body><style>body{margin:0} body:last-child { width:612px }</style><div>Content</div></body></html>`, 'body:last-child { width:390px }', 390],
+    ['body:last-child and div:last-child', `<!doctype html><head><title>Both</title></head><body><style>body{margin:0} body:last-child > div:last-child { width:612px }</style><div>Content</div></body></html>`, 'body:last-child > div:last-child { width:390px }', 390],
+  ])('preserves original structural selector matches and final author stylesheet order (%s)', async (_name, html, patchCss, patchedWidth) => {
     const address = await serve((_req, res) => {
       res.writeHead(200, { 'content-type': 'text/html' }).end(html);
     });
@@ -89,14 +91,59 @@ describe('faithful archived rendering in Chromium', () => {
       expect(baseline.status, baseline.reason).toBe('stable');
       expect(baseline.baseline.scrollWidth).toBe(original);
       expect(baseline.baseline.patchIsFinalSheet).toBe(true);
-      const patched = await runFreshTrial(archive, { browser, patchCss: 'body > div:last-child { width:400px }' });
+      const patched = await runFreshTrial(archive, { browser, patchCss });
       expect(patched.status, patched.reason).toBe('ok');
       expect(patched.patchIsFinalSheet).toBe(true);
-      expect(patched.scrollWidth).toBe(400);
+      expect(patched.scrollWidth).toBe(patchedWidth);
     } finally {
       await page.close();
       await address.close();
     }
+  });
+
+  it('detects instrumentation-induced layout drift on adjacent-sibling body style selectors and abstains', async () => {
+    const html = `<!doctype html><head><title>Adjacent style</title></head><body><style>body{margin:0} style + div { width:612px }</style><div>Content</div></body></html>`;
+    const address = await serve((_req, res) => { res.writeHead(200, { 'content-type': 'text/html' }).end(html); });
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, javaScriptEnabled: false });
+    try {
+      await page.goto(address.origin);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(612);
+      const archive = await captureTarget(address.origin, { browser });
+      const fresh = await runFreshTrial(archive, { browser });
+      expect(fresh.status).toBe('unstable');
+      expect(fresh.reason).toMatch(/Instrumentation altered layout/);
+      const stability = await checkBaselineStability(archive, { browser });
+      expect(stability.status).toBe('unstable');
+      expect(stability.reason).toMatch(/Instrumentation altered layout/);
+      expect(stability.noopCycle).toBeUndefined();
+    } finally {
+      await page.close();
+      await address.close();
+    }
+  });
+
+  it('applies fresh patches during initial parse before fragment target scrolling', async () => {
+    const address = await serve((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html' }).end(`<!doctype html><head><style>body{margin:0} #spacer{height:1800px} #target{width:100px;height:40px}</style></head><body><div id="spacer"></div><div id="target">Target</div></body></html>`);
+    });
+    try {
+      const archive = await captureTarget(address.origin + '/#target', { browser });
+      const unpatched = await runFreshTrial(archive, { browser });
+      expect(unpatched.status, unpatched.reason).toBe('ok');
+      const targetBefore = unpatched.boxes.find(b => b.key.endsWith('/div[1]'))!;
+      // Without the patch, #spacer is 1800px tall so initial navigation scrolls down to #target (y near 0 while spacer y < -1000).
+      const spacerBefore = unpatched.boxes.find(b => b.key.endsWith('/div[0]'))!;
+      expect(spacerBefore.y).toBeLessThan(-500);
+      expect(targetBefore.y).toBeGreaterThanOrEqual(0);
+
+      // With #spacer collapsed from the start during initial parse, #target sits at y=0 without needing scroll.
+      const patched = await runFreshTrial(archive, { browser, patchCss: '#spacer { height: 0; }' });
+      expect(patched.status, patched.reason).toBe('ok');
+      const spacerAfter = patched.boxes.find(b => b.key.endsWith('/div[0]'))!;
+      const targetAfter = patched.boxes.find(b => b.key.endsWith('/div[1]'))!;
+      expect(spacerAfter.y).toBe(0);
+      expect(targetAfter.y).toBe(0);
+    } finally { await address.close(); }
   });
 
   it('seals the final navigation fragment separately and restores :target offline', async () => {
@@ -143,6 +190,34 @@ describe('faithful archived rendering in Chromium', () => {
         expect(result.baseline.scrollWidth).toBe(612);
         expect(result.baseline.loadedPatchHref).toBeNull();
         expect(result.noopCycle).toBeUndefined();
+      } finally { await address.close(); }
+    },
+  );
+
+  it.each(['/__overhang_env.css', '/__overhang_patch.css', '/__overhang_patch.css?noop'])(
+    'returns unstable when an authored %s archive entry is missing (HTML link and CSS @import)', async (href) => {
+      const address = await serve((req, res) => {
+        if (req.url === href) return res.writeHead(200, { 'content-type': 'text/css' }).end('body{margin:0;width:612px}');
+        if (req.url === '/via-css') return res.writeHead(200, { 'content-type': 'text/html' }).end('<!doctype html><link rel="stylesheet" href="/author.css"><body>Content');
+        if (req.url === '/author.css') return res.writeHead(200, { 'content-type': 'text/css' }).end(`@import "${href}";`);
+        if (req.url === '/encoded') return res.writeHead(200, { 'content-type': 'text/html' }).end(`<!doctype html><link rel="stylesheet" href="${href.replace('__', '&#95;_')}"><body>Content`);
+        res.writeHead(200, { 'content-type': 'text/html' }).end(`<!doctype html><link rel="stylesheet" href="${href}"><body>Content`);
+      });
+      try {
+        for (const route of ['/', '/via-css', '/encoded']) {
+          const archive = await captureTarget(address.origin + route, { browser });
+          const entries = { ...archive.entries };
+          delete entries[address.origin + href];
+          const missingArchive = { ...archive, entries };
+
+          const trial = await runFreshTrial(missingArchive, { browser });
+          expect(trial.status, `${href} (${route})`).toBe('unstable');
+          expect(trial.unexpectedRequests, `${href} (${route})`).toContain(address.origin + href);
+
+          const stability = await checkBaselineStability(missingArchive, { browser });
+          expect(stability.status, `${href} (${route})`).toBe('unstable');
+          expect(stability.noopCycle, `${href} (${route})`).toBeUndefined();
+        }
       } finally { await address.close(); }
     },
   );

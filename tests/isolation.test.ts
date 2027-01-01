@@ -52,6 +52,31 @@ describe('authority checks before browser URL normalization', () => {
       <link href="http://[::1]/styles.css"><img src="http://127.0.0.1/img.png"><p>&#100;</p>
       <style>.br::after{content:"\\a";}</style>`))).toBe(false);
   });
+
+  it('decodes and validates embedded data: stylesheets, srcdoc, and CSS/HTML obfuscations recursively', () => {
+    const evilCss = '@import "http://127.1:5173/evil.css";';
+    const evilB64 = Buffer.from(evilCss).toString('base64');
+    const nestedB64 = Buffer.from(`@import "data:text/css;base64,${evilB64}";`).toString('base64');
+    const evilHtmlB64 = Buffer.from(`<link rel="stylesheet" href="http://127.1:5173/evil.css">`).toString('base64');
+    const safeCssB64 = Buffer.from('body{margin:0}').toString('base64');
+
+    expect(ambiguousSource(Buffer.from(`<link rel="stylesheet" href="data:text/css;base64,${evilB64}">`))).toBe(true);
+    expect(ambiguousSource(Buffer.from(`<p title=a'b><link rel="stylesheet" href="data:text/css;base64,${evilB64}"><p>it's</p>`))).toBe(true);
+    expect(ambiguousSource(Buffer.from(`<link rel=stylesheet href=data:text/css;charset=utf-8;base64,${evilB64}>`))).toBe(true);
+    expect(ambiguousSource(Buffer.from(`<link rel="stylesheet" href="data:text/css,@import%20%22http://127.1:5173/evil.css%22;">`))).toBe(true);
+    expect(ambiguousSource(Buffer.from(`@import "data:text/css;base64,${evilB64}";`))).toBe(true);
+    expect(ambiguousSource(Buffer.from(`@import url(data:text/css;base64,${evilB64});`))).toBe(true);
+    expect(ambiguousSource(Buffer.from(`<link rel="stylesheet" href="&#100;ata:text/css;base64,${evilB64}">`))).toBe(true);
+    expect(ambiguousSource(Buffer.from(`@import "\\64 ata:text/css;base64,${evilB64}";`))).toBe(true);
+    expect(ambiguousSource(Buffer.from(`<link rel="stylesheet" href="data:text/css;base64,${nestedB64}">`))).toBe(true);
+    expect(ambiguousSource(Buffer.from(`<iframe src="data:text/html;base64,${evilHtmlB64}"></iframe>`))).toBe(true);
+    expect(ambiguousSource(Buffer.from(`<iframe srcdoc="<link rel=stylesheet href='http://127&#38;#46;1:5173/evil.css'>"></iframe>`))).toBe(true);
+    expect(ambiguousSource(Buffer.from(`<link rel="stylesheet" href="data:text/css;charset=utf-16be;base64,${safeCssB64}">`))).toBe(true);
+
+    expect(ambiguousSource(Buffer.from(`<img src="data:image/png;base64,iVBORw0KGgo=">`))).toBe(false);
+    expect(ambiguousSource(Buffer.from(`<link rel="stylesheet" href="data:text/css;base64,${safeCssB64}">`))).toBe(false);
+    expect(ambiguousSource(Buffer.from(`<link rel="stylesheet" href="data:text/css,div{width:100%}">`))).toBe(false);
+  });
 });
 
 describe('local capture boundary and isolation (real Chromium, zero remote contact)', () => {
@@ -265,23 +290,88 @@ describe('local capture boundary and isolation (real Chromium, zero remote conta
     }
   });
 
-  it('handles a file disappearing between validation and read as a recorded HTTP failure', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'overhang-disappear-'));
-    const css = path.join(fs.realpathSync(root), 'missing.css');
-    fs.writeFileSync(path.join(root, 'index.html'), '<!doctype html><link rel=stylesheet href="missing.css"><div>test</div>');
-    fs.writeFileSync(css, 'div{width:612px}');
-    const read = fs.readFileSync;
-    const spy = vi.spyOn(fs, 'readFileSync').mockImplementation((file, options) => {
-      if (file === css && fs.existsSync(css)) fs.unlinkSync(css);
-      return read(file, options);
-    });
+  it('handles a disappearing file and outside-directory symlink swap between validation and open without serving outside bytes', async () => {
+    const outer = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'overhang-toctou-')));
+    const root = path.join(outer, 'docroot');
+    const sub = path.join(root, 'sub');
+    fs.mkdirSync(sub, { recursive: true });
+    const outsideSecret = path.join(outer, 'secret.css');
+    const outsideSubSecret = path.join(outer, 'nested.css');
+    fs.writeFileSync(outsideSecret, 'body{width:777px}/*OUTSIDE_SECRET*/');
+    fs.writeFileSync(outsideSubSecret, 'body{width:888px}/*DIR_ESCAPE_SECRET*/');
+    const css = path.join(root, 'missing.css');
+    const subCss = path.join(sub, 'nested.css');
+    const index = path.join(root, 'index.html');
+    fs.writeFileSync(index, '<!doctype html><link rel=stylesheet href="missing.css"><div>test</div>');
+
+    const realOpen = fs.openSync;
     try {
-      const archive = await captureTarget(path.join(root, 'index.html'), { browser });
-      expect(archive.blocked).toContainEqual(expect.objectContaining({ url: archive.entryOrigin + '/missing.css', reason: 'HTTP 500' }));
-      expect((await runFreshTrial(archive, { browser })).status).toBe('unstable');
+      // 1. Disappearing file right before openSync
+      fs.writeFileSync(css, 'div{width:612px}');
+      const vanishSpy = vi.spyOn(fs, 'openSync').mockImplementation((p, flags, mode) => {
+        if (p === css && fs.existsSync(css)) fs.unlinkSync(css);
+        return realOpen(p, flags, mode);
+      });
+      try {
+        const archive = await captureTarget(index, { browser });
+        expect(archive.blocked).toContainEqual(expect.objectContaining({ url: archive.entryOrigin + '/missing.css', reason: 'HTTP 404' }));
+        expect((await runFreshTrial(archive, { browser })).status).toBe('unstable');
+      } finally { vanishSpy.mockRestore(); }
+
+      // 2. Direct outside-directory symlink swap right before openSync
+      fs.writeFileSync(css, 'div{width:612px}');
+      const swapSpy = vi.spyOn(fs, 'openSync').mockImplementation((p, flags, mode) => {
+        if (p === css && !fs.lstatSync(css).isSymbolicLink()) {
+          fs.unlinkSync(css);
+          fs.symlinkSync(outsideSecret, css);
+        }
+        return realOpen(p, flags, mode);
+      });
+      try {
+        const archive = await captureTarget(index, { browser });
+        expect(archive.blocked).toContainEqual(expect.objectContaining({ url: archive.entryOrigin + '/missing.css', reason: 'HTTP 403' }));
+        expect(archive.entries[archive.entryOrigin + '/missing.css']?.status).toBe(403);
+        expect(archive.entries[archive.entryOrigin + '/missing.css']?.body.length).toBe(0);
+        for (const entry of Object.values(archive.entries)) expect(entry.body.toString('utf8')).not.toContain('OUTSIDE_SECRET');
+        const trial = await runFreshTrial(archive, { browser });
+        expect(trial.status).toBe('unstable');
+        expect(trial.scrollWidth).not.toBe(777);
+      } finally { swapSpy.mockRestore(); }
+
+      // 3. Intermediate directory replaced with symlink to outside directory right before openSync (and restored before post-check)
+      fs.writeFileSync(index, '<!doctype html><link rel=stylesheet href="sub/nested.css"><div>test</div>');
+      fs.writeFileSync(subCss, 'div{width:612px}');
+      const backupSub = path.join(outer, 'sub-backup');
+      let swappedSub = false;
+      const realFstat = fs.fstatSync;
+      const dirSwapSpy = vi.spyOn(fs, 'openSync').mockImplementation((p, flags, mode) => {
+        if (p === subCss && !swappedSub) {
+          swappedSub = true;
+          fs.renameSync(sub, backupSub);
+          fs.symlinkSync(outer, sub);
+        }
+        return realOpen(p, flags, mode);
+      });
+      const restoreSpy = vi.spyOn(fs, 'fstatSync').mockImplementation((fd) => {
+        const st = realFstat(fd);
+        if (swappedSub && fs.lstatSync(sub).isSymbolicLink()) {
+          fs.unlinkSync(sub);
+          fs.renameSync(backupSub, sub);
+        }
+        return st;
+      });
+      try {
+        const archive = await captureTarget(index, { browser });
+        expect(archive.blocked).toContainEqual(expect.objectContaining({ url: archive.entryOrigin + '/sub/nested.css', reason: 'HTTP 403' }));
+        expect(archive.entries[archive.entryOrigin + '/sub/nested.css']?.status).toBe(403);
+        expect(archive.entries[archive.entryOrigin + '/sub/nested.css']?.body.length).toBe(0);
+        for (const entry of Object.values(archive.entries)) expect(entry.body.toString('utf8')).not.toContain('DIR_ESCAPE_SECRET');
+        const trial = await runFreshTrial(archive, { browser });
+        expect(trial.status).toBe('unstable');
+        expect(trial.scrollWidth).not.toBe(888);
+      } finally { restoreSpy.mockRestore(); dirSwapSpy.mockRestore(); }
     } finally {
-      spy.mockRestore();
-      fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(outer, { recursive: true, force: true });
     }
   });
 
@@ -317,6 +407,46 @@ describe('local capture boundary and isolation (real Chromium, zero remote conta
       expect(archive.blocked.some(b => b.url.endsWith('/nested.css'))).toBe(true);
     } finally { await new Promise<void>(resolve => srv.close(() => resolve())); }
   });
+
+  it('delivers zero requests to a synthetic loopback destination for ambiguous imports inside embedded data: stylesheets', async () => {
+    const destHits: string[] = [];
+    const dest = http.createServer((req, res) => {
+      destHits.push(req.url ?? '');
+      res.writeHead(200, { 'content-type': 'text/css' }).end('body{width:612px}');
+    });
+    await new Promise<void>(resolve => dest.listen(0, '127.0.0.1', resolve));
+    const destPort = (dest.address() as net.AddressInfo).port;
+    const evilCss = `@import "http://127.1:${destPort}/secret.css";`;
+    const evilB64 = Buffer.from(evilCss).toString('base64');
+    const nestedB64 = Buffer.from(`@import "data:text/css;base64,${evilB64}";`).toString('base64');
+    const cases: Array<[string, Record<string, { ct: string; body: string }>]> = [
+      ['base64 link stylesheet', { '/': { ct: 'text/html', body: `<!doctype html><link rel="stylesheet" href="data:text/css;base64,${evilB64}"><p>test</p>` } }],
+      ['percent-encoded link stylesheet', { '/': { ct: 'text/html', body: `<!doctype html><link rel="stylesheet" href="data:text/css,@import%20%22http://127.1:${destPort}/secret.css%22;"><p>test</p>` } }],
+      ['external stylesheet importing data: stylesheet', {
+        '/': { ct: 'text/html', body: '<!doctype html><link rel="stylesheet" href="/style.css"><p>test</p>' },
+        '/style.css': { ct: 'text/css', body: `@import "data:text/css;base64,${evilB64}";` },
+      }],
+      ['nested base64 data: stylesheet', { '/': { ct: 'text/html', body: `<!doctype html><link rel="stylesheet" href="data:text/css;base64,${nestedB64}"><p>test</p>` } }],
+    ];
+    try {
+      for (const [label, routes] of cases) {
+        const srv = http.createServer((req, res) => {
+          const hit = routes[req.url ?? '/'];
+          if (!hit) return res.writeHead(404).end();
+          res.writeHead(200, { 'content-type': hit.ct }).end(hit.body);
+        });
+        await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', resolve));
+        try {
+          const archive = await captureTarget(`http://127.0.0.1:${(srv.address() as net.AddressInfo).port}/`, { browser });
+          expect(destHits, label).toEqual([]);
+          expect(archive.blocked.some(b => b.url === `http://127.0.0.1:${destPort}/secret.css`), label).toBe(true);
+          expect((await runFreshTrial(archive, { browser })).status, label).toBe('unstable');
+        } finally { await new Promise<void>(resolve => { srv.closeAllConnections?.(); srv.close(() => resolve()); }); }
+      }
+    } finally {
+      await new Promise<void>(resolve => { dest.closeAllConnections?.(); dest.close(() => resolve()); });
+    }
+  }, 20_000);
 
   it('rejects HTTPS CONNECT without a TLS or direct connection to the destination', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'overhang-tunnel-'));

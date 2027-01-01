@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Browser } from 'playwright';
 import { captureTarget, launchIsolatedBrowser, newIsolatedContext, startLocalStaticServer } from '../src/capture.js';
 import { DEFAULT_VIEWPORT, loadArchive, saveArchive, sha256, type Archive } from '../src/env.js';
@@ -61,6 +61,69 @@ describe('demo fixture and linked-patch runner (real Chromium)', () => {
       widths.push(res.scrollWidth);
     }
     expect(widths).toEqual([612, 448, 612, 390]);
+  }, 30_000);
+
+  it('links the patch during initial HTML navigation before load for all four demo states', async () => {
+    const sequence = [
+      { id: 'original', css: '', width: 612 },
+      { id: 'T', css: T, width: 448 },
+      { id: 'B', css: B, width: 612 },
+      { id: 'T+B', css: T + B, width: 390 },
+    ] as const;
+
+    const origNewContext = browser.newContext.bind(browser);
+    for (const s of sequence) {
+      let sawLoad = false;
+      let patchArrivedBeforeLoad = false;
+      let servedHtml = '';
+      let loadSnapshot: { scrollWidth: number; lastHref: string | null; patchStart: number; patchEnd: number; loadStart: number; loadEnd: number } | undefined;
+
+      const spy = vi.spyOn(browser, 'newContext').mockImplementationOnce(async (...args) => {
+        const ctx = await origNewContext(...args);
+        ctx.on('page', (page) => {
+          page.on('response', (res) => {
+            if (res.url() === archive.entryOrigin + archive.entryPath) {
+              void res.text().then((txt) => { servedHtml = txt; }).catch(() => {});
+            } else if (res.url().endsWith('/__overhang_patch.css') && res.request().resourceType() === 'stylesheet') {
+              patchArrivedBeforeLoad = !sawLoad;
+            }
+          });
+          page.on('load', () => {
+            sawLoad = true;
+            void page.evaluate(() => {
+              const last = Array.from(document.styleSheets).at(-1);
+              const nav = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming;
+              const pe = performance.getEntriesByType('resource').find((r) => r.name.endsWith('/__overhang_patch.css')) as PerformanceResourceTiming | undefined;
+              return {
+                scrollWidth: document.documentElement.scrollWidth,
+                lastHref: last?.ownerNode instanceof HTMLLinkElement ? last.href : null,
+                patchStart: pe?.startTime ?? Infinity,
+                patchEnd: pe?.responseEnd ?? Infinity,
+                loadStart: nav.loadEventStart,
+                loadEnd: nav.loadEventEnd,
+              };
+            }).then((snap) => { loadSnapshot = snap; }).catch(() => {});
+          });
+        });
+        return ctx;
+      });
+
+      try {
+        const res = await runFreshTrial(archive, { patchCss: s.css, browser });
+        expect(res.status, `${s.id}: ${res.reason}`).toBe('ok');
+        expect(res.scrollWidth, s.id).toBe(s.width);
+        expect(sawLoad, s.id).toBe(true);
+        expect(patchArrivedBeforeLoad, `${s.id} patch must arrive before load`).toBe(true);
+        expect(servedHtml, `${s.id} served HTML must include env and patch links`).toContain('/__overhang_env.css');
+        expect(servedHtml, `${s.id} served HTML must include patch link`).toContain('/__overhang_patch.css');
+        expect(loadSnapshot?.lastHref, s.id).toMatch(/\/__overhang_patch\.css$/);
+        expect(loadSnapshot?.scrollWidth, s.id).toBe(s.width);
+        expect(loadSnapshot!.patchStart, s.id).toBeLessThan(loadSnapshot!.loadStart);
+        expect(loadSnapshot!.patchEnd, s.id).toBeLessThanOrEqual(loadSnapshot!.loadEnd);
+      } finally {
+        spy.mockRestore();
+      }
+    }
   }, 30_000);
 
   it('reproduces all eight charter states (including C, T+C, C+B, T+C+B)', async () => {
