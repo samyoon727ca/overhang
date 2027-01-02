@@ -7,7 +7,7 @@ import path from 'node:path';
 import type { Browser } from 'playwright';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { captureTarget, launchIsolatedBrowser } from '../src/capture.js';
-import { loadArchive, saveArchive } from '../src/env.js';
+import { loadArchive, saveArchive, sealArchive, sha256 } from '../src/env.js';
 import { checkBaselineStability, runFreshTrial } from '../src/runner.js';
 
 async function serve(handler: http.RequestListener) {
@@ -147,6 +147,84 @@ describe('faithful archived rendering in Chromium', () => {
       expect(trial.loadedPatchHref).toBeNull();
     } finally { await address.close(); }
   });
+
+  it('flags missing reserved stylesheets hidden via HTML5 foreign breakout, unclosed SVG style, double-escaped script, text/plain, or Shift_JIS data:image/png', async () => {
+    const b64 = (css: string) => `data:text/css;base64,${Buffer.from(css).toString('base64')}`;
+    const cases: Array<[string, (origin: string) => Record<string, { ct: string; body: string }>]> = [
+      ['SVG p breakout comment', origin => ({ '/': { ct: 'text/html', body: `<!doctype html><svg><p><style>/*<!--*/</style><link rel="stylesheet" href="${b64(`@import "${origin}/__overhang_patch.css";`)}">` } })],
+      ['unclosed SVG style', origin => ({ '/': { ct: 'text/html', body: `<!doctype html><svg><style>@import "${b64(`@import "${origin}/__overhang_patch.css";`)}";` } })],
+      ['nested SVG style', origin => ({ '/': { ct: 'text/html', body: `<!doctype html><svg><style><style></style>@import "${b64(`@import "${origin}/__overhang_patch.css";`)}";</style></svg>` } })],
+      ['script double-escaped', origin => ({ '/': { ct: 'text/html', body: `<!doctype html><script><!--<script></script><title>--></script><link rel="stylesheet" href="${b64(`@import "${origin}/__overhang_patch.css";`)}">` } })],
+      ['quirks external text/plain sheet', origin => ({
+        '/': { ct: 'text/html', body: '<link rel="stylesheet" href="/sheet.txt"><body>Content' },
+        '/sheet.txt': { ct: 'text/plain', body: `@import "${origin}/__overhang_patch.css";` },
+      })],
+    ];
+    for (const [label, makeRoutes] of cases) {
+      const address = await serve((req, res) => {
+        if (req.url === '/__overhang_patch.css') return res.writeHead(200, { 'content-type': 'text/css' }).end('body{width:612px}');
+        const hit = makeRoutes(`http://${req.headers.host}`)[req.url ?? '/'];
+        if (!hit) return res.writeHead(404).end();
+        res.writeHead(200, { 'content-type': hit.ct }).end(hit.body);
+      });
+      try {
+        const archive = await captureTarget(address.origin, { browser });
+        const url = address.origin + '/__overhang_patch.css';
+        expect(archive.entries[url]?.status, label).toBe(200);
+        delete archive.entries[url];
+        const trial = await runFreshTrial(archive, { browser });
+        expect(trial.status, label).toBe('unstable');
+        expect(trial.unexpectedRequests, label).toContain(url);
+        expect(trial.loadedPatchHref, label).toBeNull();
+      } finally { await address.close(); }
+    }
+
+    // Even in a synthetic archive with blocked: [], a quirks-mode Shift_JIS data:image/png sheet importing a missing reserved stylesheet must not receive Overhang's synthetic patch.
+    const origin = 'http://overhang.localhost';
+    const patchUrl = origin + '/__overhang_patch.css';
+    const sjis = Buffer.concat([
+      Buffer.from('@charset "shift_jis";.a{content:"', 'latin1'),
+      Buffer.from([0x81, 0x5c]),
+      Buffer.from(`";}body{background-image:url("${patchUrl}");}`, 'latin1'),
+    ]);
+    const body = Buffer.from(`<link rel=stylesheet href="data:image/png;base64,${sjis.toString('base64')}"><body>Content`);
+    const archive = sealArchive({
+      entryPath: '/',
+      fragment: '',
+      entryOrigin: origin,
+      entries: { [origin + '/']: { status: 200, headers: { 'content-type': 'text/html' }, body, sha256: sha256(body) } },
+      blocked: [],
+      ignored: [],
+    });
+    const trial = await runFreshTrial(archive, { browser });
+    expect(trial.status).toBe('unstable');
+    expect(trial.unexpectedRequests).toContain(patchUrl);
+    expect(trial.loadedPatchHref).toBeNull();
+  }, 20_000);
+
+  it('handles SVG <link> elements and unclosed <svg> tags without throwing in readSnap', async () => {
+    const cases: Array<[string, string, 'ok' | 'unstable']> = [
+      ['SVG link element', '<!doctype html><body><svg><link></svg><div>ok</div></body>', 'ok'],
+      ['unclosed SVG without stylesheet', '<!doctype html><body><svg><rect width="10" height="10">', 'ok'],
+      ['unclosed SVG style at EOF', '<!doctype html><body><svg><style>body{margin:0}', 'unstable'],
+      ['closed style inside unclosed SVG', '<!doctype html><body><svg><style>body{margin:0}</style><rect width="10" height="10">', 'unstable'],
+    ];
+    for (const [label, html, expectedStatus] of cases) {
+      const address = await serve((_req, res) => { res.writeHead(200, { 'content-type': 'text/html' }).end(html); });
+      try {
+        const archive = await captureTarget(address.origin, { browser });
+        const trial = await runFreshTrial(archive, { browser });
+        expect(trial.status, `${label}: ${trial.reason}`).toBe(expectedStatus);
+        if (expectedStatus === 'ok') {
+          expect(trial.patchIsFinalSheet, label).toBe(true);
+          const stability = await checkBaselineStability(archive, { browser });
+          expect(stability.status, `${label}: ${stability.reason}`).toBe('stable');
+        } else {
+          expect(trial.reason, label).toMatch(/Patch link verification failed/);
+        }
+      } finally { await address.close(); }
+    }
+  }, 20_000);
 
   it.each([
     ['head style', `<!doctype html><title>literal &lt;/head&gt;</title><!-- </head> --><style>body{margin:0} body > div:last-child { width:612px }</style><body><div>Content</div></body></html>`, 'body > div:last-child { width:400px }', 400],

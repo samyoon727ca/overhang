@@ -10,7 +10,7 @@ export function buildEnvRecord(browser: Browser, viewport: Viewport, fonts: stri
 const readSnap = (page: Page, patch: string, reserved: string[], control?: 'original' | 'patch') => page.evaluate(async ({ patch, env, reserved, control, envCss }) => {
   if (control) {
     const sheet = new CSSStyleSheet(); sheet.replaceSync(envCss); document.adoptedStyleSheets = [sheet];
-    for (const el of document.querySelectorAll('link')) if (el.href === env || (control === 'original' && el.href === patch)) el.remove();
+    for (const el of document.querySelectorAll('link')) if (el instanceof HTMLLinkElement && (el.href === env || (control === 'original' && el.href === patch))) el.remove();
   }
   document.body?.getBoundingClientRect(); await document.fonts.ready;
   const boxes: BoxSnap[] = [], stack: Array<[Element, string]> = [[document.documentElement, 'html[0]']];
@@ -22,7 +22,7 @@ const readSnap = (page: Page, patch: string, reserved: string[], control?: 'orig
     for (let i = 0, idx = 0; i < el.childNodes.length; i++) { const n = el.childNodes[i]!; if (n instanceof HTMLLinkElement && (n.href === env || n.href === patch)) continue; if (n instanceof Element) children.push([n, `${key}/${n.localName}[${idx}]`]); idx++; }
     for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]!);
   }
-  for (const el of document.querySelectorAll('link')) { const u = el.href.split('#', 1)[0] ?? ''; if (u === env) envLinks++; else if (u === patch) patchLinks++; else if (reserved.includes(u)) extraReserved = true; }
+  for (const el of document.querySelectorAll('link')) { if (!(el instanceof HTMLLinkElement)) continue; const u = el.href.split('#', 1)[0] ?? ''; if (u === env) envLinks++; else if (u === patch) patchLinks++; else if (reserved.includes(u)) extraReserved = true; }
   const sheets = Array.from(document.styleSheets), ss: CSSStyleSheet[] = [...sheets];
   while (ss.length) { const sh = ss.pop()!; try { for (const rule of sh.cssRules) if (rule instanceof CSSImportRule) { if (reserved.includes((rule.styleSheet?.href ?? new URL(rule.href, sh.href ?? location.href).href).split('#', 1)[0] ?? '')) extraReserved = true; if (rule.styleSheet) ss.push(rule.styleSheet); } } catch { /* cross-origin */ } }
   const root = document.scrollingElement, last = sheets.at(-1), nav = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined, pe = performance.getEntriesByType('resource').find(e => e.name === patch) as PerformanceResourceTiming | undefined;
@@ -42,17 +42,17 @@ async function measureSettled(page: Page, patch: string, reserved: string[], con
   return { snap, settled: false };
 }
 async function replacePatchLink(page: Page, prev: string, next: string) {
-  await page.evaluate(({ prev, next }) => document.querySelector(`link[href="${prev}"]`)?.replaceWith(Object.assign(document.createElement('link'), { rel: 'stylesheet', href: next })), { prev, next });
+  await page.evaluate(({ prev, next }) => Array.from(document.querySelectorAll('link')).find(el => el instanceof HTMLLinkElement && el.href === prev)?.replaceWith(Object.assign(document.createElement('link'), { rel: 'stylesheet', href: next })), { prev, next });
   for (let i = 0; i < 30; i++, await new Promise(resolve => setTimeout(resolve, 25))) if (await page.evaluate(url => Array.from(document.styleSheets).some(s => s.href === url), next)) return;
 }
 async function replay(browser: Browser, archive: Archive, css: string, viewport: Viewport, cycle: boolean) {
   const entryUrl = archive.entryOrigin + archive.entryPath, envUrl = archive.entryOrigin + ENV_PATH, patchUrl = archive.entryOrigin + PATCH_PATH, noopUrl = patchUrl + '?noop';
   const known = new Set(archive.blocked.map(b => b.url)), missing = archive.blocked[0], reserved = [patchUrl, noopUrl, envUrl];
   const checkEntry = (raw: string, entry: Archive['entries'][string], dest?: string) => {
-    const type = String(entry.headers?.['content-type']), location = entry.headers?.location;
+    const ct = entry.headers?.['content-type'], type = Array.isArray(ct) ? ct.join('; ') : String(ct ?? ''), location = entry.headers?.location;
     if (entry.status >= 300 && entry.status < 400 && typeof location === 'string' && URL.canParse(location, raw)) return reserved.find(u => u === new URL(location, raw).href.split('#')[0]);
-    const isCss = dest === 'style' || /css/i.test(type) || raw.endsWith('.css');
-    if (isCss || raw === entryUrl || /html|xml|svg/i.test(type)) return inspectSource(entry.body, isCss, raw, reserved);
+    const isCss = dest === 'style' || /css/i.test(type) || raw.endsWith('.css'), isDoc = raw === entryUrl || /html|xml|svg/i.test(type);
+    return inspectSource(entry.body, dest === 'style' ? true : isDoc ? false : isCss ? true : 'binary', raw, reserved, 0, type);
   };
   let collision = reserved.find(url => url in archive.entries || known.has(url)), inNoop = false, navDone = false, currentPatch = patchUrl, loadedDuringNav = false, response: Response | undefined;
   for (const [url, { value }] of Object.entries(Object.getOwnPropertyDescriptors(archive.entries))) if (value) collision ??= checkEntry(url, value);

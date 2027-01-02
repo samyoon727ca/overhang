@@ -35,7 +35,24 @@ function embeddedSheets(css: string): Array<[string, string]> {
     ['template SVG script', `<!doctype html><template><svg><script/></svg></template>${link}`],
     ['template SVG style', `<!doctype html><template><svg><style/></svg></template><link rel=stylesheet href=${sheet}>`],
     ['SVG title', `<!doctype html><svg><title>${link}</title></svg>`],
+    ['unclosed SVG style', `<!doctype html><svg><style>${nested}`],
+    ['nested SVG style', `<!doctype html><svg><style><style></style>${nested}</style></svg>`],
+    ['SVG foreignObject style closing svg', `<!doctype html><svg><foreignObject><style>/*</svg>*/${nested}</style></foreignObject></svg>`],
+    ['SVG p breakout style comment', `<!doctype html><svg><p><style>/*<!--*/</style>${link}`],
+    ['MathML p breakout style comment', `<!doctype html><math><p><style>/*<!--*/</style>${link}`],
+    ['SVG foreignObject style comment', `<!doctype html><svg><foreignObject><style>/*<!--*/</style>${link}</foreignObject></svg>`],
+    ['SVG p breakout script comment', `<!doctype html><svg><p><script>/*<!--*/</script>${link}`],
+    ['script double-escaped state', `<!doctype html><script><!--<script></script><title>--></script>${link}`],
+    ['noscript link', `<!doctype html><noscript>${link}</noscript>`],
   ];
+}
+
+function shiftJisSheet(targetUrl: string, includeAtCharset = true): Buffer {
+  return Buffer.concat([
+    Buffer.from(`${includeAtCharset ? '@charset "shift_jis";' : ''}.a{content:"`, 'latin1'),
+    Buffer.from([0x81, 0x5c]),
+    Buffer.from(`";}body{background-image:url("${targetUrl}");}`, 'latin1'),
+  ]);
 }
 
 describe('authority checks before browser URL normalization', () => {
@@ -50,11 +67,20 @@ describe('authority checks before browser URL normalization', () => {
     }
   });
 
-  it('checks CSS imports even under a binary MIME and fails closed on malformed data', () => {
+  it('checks CSS imports and @charset even under a binary MIME or reserved scan and fails closed on malformed data', () => {
     const css = Buffer.from('@import "http://127.1:5173/secret.css";').toString('base64');
-    for (const url of [`data:image/png;base64,${css}`, 'data:text/css;base64,!', 'data:text/plain']) {
+    const sjisPng = `data:image/png;base64,${shiftJisSheet('http://127.1:5173/secret.css').toString('base64')}`;
+    const sjisReserved = `data:image/png;base64,${shiftJisSheet('http://localhost:5173/__overhang_patch.css').toString('base64')}`;
+    for (const url of [`data:image/png;base64,${css}`, sjisPng, 'data:text/css;base64,!', 'data:text/plain']) {
       expect(ambiguousSource(Buffer.from(`<link rel=stylesheet href="${url}">`)), url).toBe(true);
     }
+    expect(inspectSource(Buffer.from(`<link rel=stylesheet href="${sjisReserved}">`), false, 'http://localhost:5173', ['http://localhost:5173/__overhang_patch.css'])).toBe('unsafe');
+    expect(ambiguousSource(Buffer.from('@charset "utf-8";body{margin:0}'), true)).toBe(false);
+    expect(ambiguousSource(shiftJisSheet('http://127.1:5173/secret.css', false), true, 'text/css; charset=shift_jis')).toBe(true);
+    expect(ambiguousSource(Buffer.from('<!doctype html><meta charset="shift_jis"><p>hi</p>'), false)).toBe(true);
+    expect(ambiguousSource(Buffer.from('<!doctype html><meta http-equiv="content-type" content="text/html; charset=shift_jis"><p>hi</p>'), false)).toBe(true);
+    expect(ambiguousSource(Buffer.from('<!doctype html><meta charset="utf-8"><p>hi</p>'), false)).toBe(false);
+    expect(ambiguousSource(Buffer.from(`<?xml-stylesheet type="text/css" href="data:text/css;base64,${css}"?><root/>`), false, 'application/xml')).toBe(true);
   });
 
   it.each(['svg', 'math'])('inspects nested tags and closed styles in %s without skipping markup', tag => {
@@ -508,7 +534,10 @@ describe('local capture boundary and isolation (real Chromium, zero remote conta
     const evilCss = `@import "http://127.1:${destPort}/secret.css";`;
     const evilB64 = Buffer.from(evilCss).toString('base64');
     const nestedB64 = Buffer.from(`@import "data:text/css;base64,${evilB64}";`).toString('base64');
-    const cases: Array<[string, Record<string, { ct: string; body: string }>]> = [
+    const sjisPngB64 = shiftJisSheet(`http://127.1:${destPort}/secret.css`).toString('base64');
+    const xhtml = `<html xmlns="http://www.w3.org/1999/xhtml"><head><title/><link rel="stylesheet" href="data:text/css;base64,${evilB64}"/></head><body>ok</body></html>`;
+    const svgXml = `<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><title/><link xmlns="http://www.w3.org/1999/xhtml" rel="stylesheet" href="data:text/css;base64,${evilB64}"/></foreignObject></svg>`;
+    const cases: Array<[string, Record<string, { ct: string; body: string | Buffer }>]> = [
       ['base64 link stylesheet', { '/': { ct: 'text/html', body: `<!doctype html><link rel="stylesheet" href="data:text/css;base64,${evilB64}"><p>test</p>` } }],
       ['nonbreaking space in bare attribute', { '/': { ct: 'text/html; charset=utf-8', body: `<!doctype html><link rel=stylesheet data-note=a\u00a0href href="data:text/css;base64,${evilB64}"><p>test</p>` } }],
       ['percent-encoded link stylesheet', { '/': { ct: 'text/html', body: `<!doctype html><link rel="stylesheet" href="data:text/css,@import%20%22http://127.1:${destPort}/secret.css%22;"><p>test</p>` } }],
@@ -517,6 +546,13 @@ describe('local capture boundary and isolation (real Chromium, zero remote conta
         '/style.css': { ct: 'text/css', body: `@import "data:text/css;base64,${evilB64}";` },
       }],
       ['nested base64 data: stylesheet', { '/': { ct: 'text/html', body: `<!doctype html><link rel="stylesheet" href="data:text/css;base64,${nestedB64}"><p>test</p>` } }],
+      ['quirks data:image/png shift_jis stylesheet', { '/': { ct: 'text/html', body: `<link rel=stylesheet href="data:image/png;base64,${sjisPngB64}"><body>hi` } }],
+      ['HTTP content-type shift_jis stylesheet', {
+        '/': { ct: 'text/html', body: '<!doctype html><link rel="stylesheet" href="/style.css"><body>hi' },
+        '/style.css': { ct: 'text/css; charset=shift_jis', body: shiftJisSheet(`http://127.1:${destPort}/secret.css`, false) },
+      }],
+      ['XHTML self-closing title before data: link', { '/': { ct: 'application/xhtml+xml', body: xhtml } }],
+      ['SVG+XML foreignObject self-closing title', { '/': { ct: 'image/svg+xml', body: svgXml } }],
     ];
     for (const [label, body] of embeddedSheets(evilCss)) cases.push([label, { '/': { ct: 'text/html', body } }]);
     try {
@@ -537,7 +573,7 @@ describe('local capture boundary and isolation (real Chromium, zero remote conta
     } finally {
       await new Promise<void>(resolve => { dest.closeAllConnections?.(); dest.close(() => resolve()); });
     }
-  }, 20_000);
+  }, 30_000);
 
   it('rejects HTTPS CONNECT without a TLS or direct connection to the destination', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'overhang-tunnel-'));

@@ -74,7 +74,7 @@ export async function captureTarget(target: string, opts: { browser?: Browser; v
         if (!/^(?:identity)?$/i.test(reply.headers['content-encoding'] ?? '')) throw new Error('Compressed resources are unsupported');
         const next = reply.headers.location?.trim();
         if ([301, 302, 303, 307, 308].includes(reply.status) && next) await validateLoopbackUrl(redirectUrl(next, url), opts.lookup);
-        else if (['document', 'iframe', 'frame', 'object', 'embed', 'style'].includes(destination ?? '') || /html|css|xml|svg/i.test(reply.headers['content-type'] ?? '')) unsafe ||= ambiguousSource(reply.body, destination === 'style');
+        else if (['document', 'iframe', 'frame', 'object', 'embed', 'style'].includes(destination ?? '') || /html|css|xml|svg/i.test(reply.headers['content-type'] ?? '')) unsafe ||= ambiguousSource(reply.body, destination === 'style' || (destination !== 'document' && /css/i.test(reply.headers['content-type'] ?? '')), reply.headers['content-type']);
         const headers = Object.fromEntries(replayHeaders.flatMap(name => reply.headers[name] === undefined ? [] : [[name, reply.headers[name]]]));
         return entries[raw] = { ...reply, headers, sha256: sha256(reply.body) };
       } catch (err) { failures.set(raw, String(err)); }
