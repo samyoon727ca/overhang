@@ -126,6 +126,29 @@ describe('faithful archived rendering in Chromium', () => {
   });
 
   it.each([
+    ['/__overhang_patch.css', 'data:text/plain;base64,'],
+    ['/__overhang_env.css', 'data:,'],
+  ])('reports missing %s imported by a quirks-mode %s sheet', async (path, prefix) => {
+    const address = await serve((req, res) => {
+      if (req.url === path) return res.writeHead(200, { 'content-type': 'text/css' }).end('body{width:612px}');
+      const css = `@import "http://${req.headers.host}${path}";`;
+      const payload = prefix === 'data:,' ? encodeURIComponent(css) : Buffer.from(css).toString('base64');
+      res.writeHead(200, { 'content-type': 'text/html' }).end(`<link rel="stylesheet" href="${prefix}${payload}"><body>Content`);
+    });
+    try {
+      const archive = await captureTarget(address.origin, { browser });
+      const url = address.origin + path;
+      expect(archive.blocked).toEqual([]);
+      expect(archive.entries[url]?.status).toBe(200);
+      delete archive.entries[url];
+      const trial = await runFreshTrial(archive, { browser });
+      expect(trial.status).toBe('unstable');
+      expect(trial.unexpectedRequests).toContain(url);
+      expect(trial.loadedPatchHref).toBeNull();
+    } finally { await address.close(); }
+  });
+
+  it.each([
     ['head style', `<!doctype html><title>literal &lt;/head&gt;</title><!-- </head> --><style>body{margin:0} body > div:last-child { width:612px }</style><body><div>Content</div></body></html>`, 'body > div:last-child { width:400px }', 400],
     ['body style', `<!doctype html><head><title>Body style</title></head><body><style>body{margin:0} body > div:last-child { width:612px }</style><div>Content</div></body></html>`, 'body > div:last-child { width:400px }', 400],
     ['body:last-child', `<!doctype html><head><title>Body last-child</title></head><body><style>body{margin:0} body:last-child { width:612px }</style><div>Content</div></body></html>`, 'body:last-child { width:390px }', 390],

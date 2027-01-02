@@ -7,7 +7,7 @@ import path from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Browser } from 'playwright';
 import { captureTarget, launchIsolatedBrowser, startLocalStaticServer } from '../src/capture.js';
-import { ambiguousSource, isIgnoredRequest, openConfinedFile, validateLoopbackUrl } from '../src/env.js';
+import { ambiguousSource, inspectSource, isIgnoredRequest, openConfinedFile, validateLoopbackUrl } from '../src/env.js';
 import { runFreshTrial } from '../src/runner.js';
 
 function rawHttpStatus(port: number, rawRequestPath: string, method = 'GET'): Promise<number> {
@@ -25,7 +25,44 @@ function rawHttpStatus(port: number, rawRequestPath: string, method = 'GET'): Pr
   });
 }
 
+function embeddedSheets(css: string): Array<[string, string]> {
+  const sheet = 'data:text/css;base64,' + Buffer.from(css).toString('base64');
+  const nested = `@import "${sheet}";`;
+  const link = `<link rel="stylesheet" href="${sheet}">`;
+  return [
+    ['quirks default MIME', `<link rel=stylesheet href="data:,${encodeURIComponent(nested)}">`],
+    ['quirks text/plain', `<link rel=stylesheet href="data:text/plain;base64,${Buffer.from(nested).toString('base64')}">`],
+    ['template SVG script', `<!doctype html><template><svg><script/></svg></template>${link}`],
+    ['template SVG style', `<!doctype html><template><svg><style/></svg></template><link rel=stylesheet href=${sheet}>`],
+    ['SVG title', `<!doctype html><svg><title>${link}</title></svg>`],
+  ];
+}
+
 describe('authority checks before browser URL normalization', () => {
+  it('checks embedded imports in quirks mode and foreign content before rendering', () => {
+    for (const [label, html] of embeddedSheets('@import "http://127.1:5173/secret.css";')) {
+      expect(ambiguousSource(Buffer.from(html)), label).toBe(true);
+    }
+    const origin = 'http://localhost:5173', patch = origin + '/__overhang_patch.css';
+    for (const [label, html] of embeddedSheets(`@import "${patch}";`)) {
+      expect(ambiguousSource(Buffer.from(html)), label).toBe(false);
+      expect(inspectSource(Buffer.from(html), false, origin, [patch]), label).toBe(patch);
+    }
+  });
+
+  it('checks CSS imports even under a binary MIME and fails closed on malformed data', () => {
+    const css = Buffer.from('@import "http://127.1:5173/secret.css";').toString('base64');
+    for (const url of [`data:image/png;base64,${css}`, 'data:text/css;base64,!', 'data:text/plain']) {
+      expect(ambiguousSource(Buffer.from(`<link rel=stylesheet href="${url}">`)), url).toBe(true);
+    }
+  });
+
+  it.each(['svg', 'math'])('inspects nested tags and closed styles in %s without skipping markup', tag => {
+    const sheet = 'data:text/css;base64,' + Buffer.from('@import "http://127.1/secret.css";').toString('base64');
+    expect(ambiguousSource(Buffer.from(`<${tag}><style>@import "${sheet}";</style></${tag}>`))).toBe(true);
+    expect(ambiguousSource(Buffer.from(`<${tag} data-path=folder/><title><link rel=stylesheet href="${sheet}"></title></${tag}>`))).toBe(true);
+  });
+
   it('bounds scanning of unfinished tags in HTML and CSS comments', () => {
     // A synchronous regexp hang prevents even Vitest timers from firing in the same process.
     const output = execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
@@ -481,6 +518,7 @@ describe('local capture boundary and isolation (real Chromium, zero remote conta
       }],
       ['nested base64 data: stylesheet', { '/': { ct: 'text/html', body: `<!doctype html><link rel="stylesheet" href="data:text/css;base64,${nestedB64}"><p>test</p>` } }],
     ];
+    for (const [label, body] of embeddedSheets(evilCss)) cases.push([label, { '/': { ct: 'text/html', body } }]);
     try {
       for (const [label, routes] of cases) {
         const srv = http.createServer((req, res) => {

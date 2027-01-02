@@ -26,25 +26,28 @@ const HEAD_TAGS = /^(?:html|head|base|basefont|bgsound|link|meta|noframes|noscri
 // Consume each attribute once, at the cursor. Only ASCII HTML whitespace terminates a bare value.
 export function scanHtml(html: string) {
   const tags = /<!--(?:>|->|[\s\S]*?(?:--!?>|$))|<![^>]*>?|<(\/?)([a-z?][^ \t\r\n\f/>]*)/gi;
-  const token = /[ \t\r\n\f/]+|>|([^ \t\r\n\f/>][^ \t\r\n\f/=>]*)(?:[ \t\r\n\f]*=[ \t\r\n\f]*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^ \t\r\n\f>]*)))?/y;
+  const token = /[ \t\r\n\f]+|\/?>|\/|([^ \t\r\n\f/>][^ \t\r\n\f/=>]*)(?:[ \t\r\n\f]*=[ \t\r\n\f]*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^ \t\r\n\f>]*)))?/y;
   const urls: string[] = [], srcdocs: string[] = [], styles: string[] = [], containers: number[] = [];
-  let headEnd: number | undefined, baseHref: string | undefined, lastSheet = 0, pos = 0, templates = 0;
-  for (let match; (match = tags.exec(html)); ) {
+  let headEnd: number | undefined, baseHref: string | undefined, lastSheet = 0, pos = 0, templates = 0, foreign = 0, styleStart = 0;
+  for (let match, attr; (match = tags.exec(html)); ) {
     if (!templates && html.slice(pos, match.index).trim()) headEnd ??= pos;
     pos = tags.lastIndex;
     if (!match[2]) continue;
     const tag = match[2].toLowerCase(), attrs = new Map<string, string>();
     token.lastIndex = pos;
-    for (let a; (a = token.exec(html)) && a[0] !== '>'; )
-      if (a[1] && !attrs.has(a[1].toLowerCase())) attrs.set(a[1].toLowerCase(), decodeHtml(a[2] ?? a[3] ?? a[4] ?? ''));
-    if (!token.lastIndex) break;
+    while ((attr = token.exec(html)) && attr[0] !== '>' && attr[0] !== '/>')
+      if (attr[1] && !attrs.has(attr[1].toLowerCase())) attrs.set(attr[1].toLowerCase(), decodeHtml(attr[2] ?? attr[3] ?? attr[4] ?? ''));
+    if (!attr) break;
     tags.lastIndex = pos = token.lastIndex;
     if (tag === 'template') { templates = Math.max(0, templates + (match[1] ? -1 : 1)); continue; }
     if (!templates && (match[1] ? tag === 'head' : !HEAD_TAGS.test(tag))) headEnd ??= match.index;
+    if (tag === 'svg' || tag === 'math') foreign = Math.max(0, foreign + (match[1] ? -1 : attr[0] === '/>' ? 0 : 1));
     if (!templates && /^(?:svg|math|table)$/.test(tag)) {
-      if (!match[1] && html[pos - 2] !== '/') containers.push(pos);
+      if (!match[1] && attr[0] !== '/>') containers.push(pos);
       if (match[1] && (containers.pop() ?? Infinity) < lastSheet) lastSheet = pos;
     }
+    if (foreign && tag === 'style' && match[1] && styleStart) styles.push(html.slice(styleStart, match.index));
+    if (foreign && tag === 'style') styleStart = match[1] || attr[0] === '/>' ? 0 : pos;
     if (match[1]) continue;
     for (const [name, value] of attrs) {
       if (/^(?:href|src|data|action|poster|cite|formaction|xlink:href)$/.test(name)) urls.push(value);
@@ -54,7 +57,7 @@ export function scanHtml(html: string) {
     }
     if (tag === 'meta' && attrs.get('http-equiv')?.toLowerCase() === 'refresh') urls.push((attrs.get('content') ?? '').replace(/^[^;,]*[;,]\s*(?:url\s*=\s*)?["']?/i, '').replace(/["']$/, ''));
     if (tag === 'base' && !templates) baseHref ??= attrs.get('href');
-    if (/^(?:script|style|title|textarea|xmp|iframe|noembed|noframes)$/.test(tag) && !(containers.length && html[pos - 2] === '/')) {
+    if (!foreign && /^(?:script|style|title|textarea|xmp|iframe|noembed|noframes)$/.test(tag)) {
       const close = new RegExp(`</${tag}(?=[ \\t\\r\\n\\f/>])[^>]*>?`, 'i').exec(html.slice(pos));
       if (tag === 'style') styles.push(html.slice(pos, close ? pos + close.index : html.length));
       tags.lastIndex = pos = close ? pos + close.index + close[0].length : html.length;
@@ -69,16 +72,14 @@ export function extractCssUrls(css: string): string[] {
   csstree.tokenize(css, (type, s, e) => { if (tokens.has(type)) urls.push(tokens.get(type)!.decode(css.slice(s, e))); });
   return urls;
 }
-const SAFE_DATA_MIME = /^(?:image\/(?:png|jpeg|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon)|font\/(?:woff2?|ttf|otf)|application\/(?:font-woff2?|x-font-(?:ttf|otf)|vnd\.ms-fontobject))$/, SAFE_CHARSET = /^(?:utf-?8|(?:us-)?ascii|latin1|iso-8859-1|windows-1252)$/i;
-function decodeDataUrl(rawUrl: string): { unsafe: boolean; body?: Buffer; css?: boolean } {
-  const noHash = cleanUrl(rawUrl).slice(5).split('#', 1)[0] ?? '', comma = noHash.indexOf(',');
-  if (comma === -1) return { unsafe: true };
-  const [rawMime = '', ...params] = noHash.slice(0, comma).split(';').map(p => p.trim()), mime = (rawMime || 'text/plain').toLowerCase();
-  if (params.some(p => { const m = /^charset\s*=\s*"?([^"]*)"?$/i.exec(p); return Boolean(m?.[1] && !SAFE_CHARSET.test(m[1].trim())); })) return { unsafe: true };
-  if (SAFE_DATA_MIME.test(mime)) return { unsafe: false };
-  const css = mime === 'text/css', pct = Buffer.from(Buffer.from(noHash.slice(comma + 1), 'utf8').toString('latin1').replace(/%([0-9a-f]{2})/gi, (_, h: string) => String.fromCharCode(parseInt(h, 16))), 'latin1');
-  if (!params.some(p => p.toLowerCase() === 'base64')) return { unsafe: false, css, body: pct };
-  const b64 = pct.toString('latin1').replace(/[\t\n\f\r ]/g, ''); return b64.length % 4 === 1 || !/^[A-Za-z0-9+/]*={0,2}$/.test(b64) ? { unsafe: true } : { unsafe: false, css, body: Buffer.from(b64, 'base64') };
+const BINARY_DATA = /^data:\s*(?:image\/(?:png|jpeg|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon)|font\/(?:woff2?|ttf|otf)|application\/(?:font-woff2?|x-font-(?:ttf|otf)|vnd\.ms-fontobject))\s*[;,]/i;
+const SAFE_CHARSET = /^(?:utf-?8|(?:us-)?ascii|latin1|iso-8859-1|windows-1252)$/i;
+function decodeDataUrl(url: string): Buffer | undefined {
+  const parts = /^data:([^,#]*),([^#]*)/i.exec(url);
+  if (!parts || [...parts[1]!.matchAll(/;\s*charset\s*=\s*"?([^";]+)/gi)].some(m => !SAFE_CHARSET.test(m[1]!.trim()))) return;
+  const bytes = Buffer.from(parts[2]!).toString('latin1').replace(/%([0-9a-f]{2})/gi, (_, h: string) => String.fromCharCode(parseInt(h, 16)));
+  if (!/;\s*base64\s*$/i.test(parts[1]!)) return Buffer.from(bytes, 'latin1');
+  try { return Buffer.from(atob(bytes), 'latin1'); } catch { return; }
 }
 // The proxy sees canonical URLs. Refuse further loads if source could disguise a loopback authority.
 const loopback = /^(?:\[::1\]|127\.0\.0\.1|localhost)(?::[1-9]\d{0,4})?$/i;
@@ -90,17 +91,17 @@ function hasAmbiguousAuthority(raw: string): boolean {
   return false;
 }
 export const ambiguousSource = (body: Buffer, css = !/^\s*</.test(body.toString())) => Boolean(inspectSource(body, css));
-export function inspectSource(body: Buffer, css: boolean, base?: string, reserved?: string[], depth = 0): string | undefined {
+export function inspectSource(body: Buffer, css: boolean | 'data' | 'binary', base?: string, reserved?: string[], depth = 0): string | undefined {
   const text = body.toString(), charset = /@charset\s+["']([^"']+)["']/i.exec(text)?.[1];
-  if (depth > 4 || [0xfffe, 0xfeff].includes((body[0]! << 8) | body[1]!) || (!reserved && (hasAmbiguousAuthority(text) || (charset && !SAFE_CHARSET.test(charset.trim()))))) return 'unsafe';
-  const source = css ? undefined : scanHtml(text);
+  if (depth > 4 || [0xfffe, 0xfeff].includes((body[0]! << 8) | body[1]!) || (!reserved && css !== 'binary' && (hasAmbiguousAuthority(text) || (charset && !SAFE_CHARSET.test(charset.trim()))))) return 'unsafe';
+  const source = !css || css === 'data' ? scanHtml(text) : undefined;
   if (source?.baseHref && URL.canParse(source.baseHref, base)) base = new URL(source.baseHref, base).href;
-  const urls = source ? [...source.urls, ...source.styles.flatMap(extractCssUrls)] : extractCssUrls(text);
+  // Quirks mode accepts stylesheets even with a missing or non-CSS data MIME.
+  const urls = [...(source?.urls ?? []), ...(source?.styles.flatMap(extractCssUrls) ?? []), ...(css ? extractCssUrls(text) : [])];
   for (const url of urls.map(cleanUrl)) {
     if (/^data:/i.test(url)) {
       const data = decodeDataUrl(url);
-      if (data.unsafe) return 'unsafe';
-      const hit = data.body && inspectSource(data.body, !!data.css, base, reserved, depth + 1);
+      const hit = data ? inspectSource(data, BINARY_DATA.test(url) ? 'binary' : 'data', base, reserved, depth + 1) : 'unsafe';
       if (hit) return hit;
     } else if (!reserved && hasAmbiguousAuthority(url)) return 'unsafe';
     else if (reserved && URL.canParse(url, base) && reserved.includes(new URL(url, base).href.split('#')[0]!)) return url || base;
