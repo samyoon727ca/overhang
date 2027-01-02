@@ -1,0 +1,29 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Check PR non-test line budget (< 400)
+        if: github.event_name == 'pull_request'
+        run: |
+          exclusions=(. ':!tests/**' ':!docs/**' ':!fixtures/**' ':!*.md' ':!package-lock.json' ':!LICENSE' ':!.gitignore')
+          if ! git cat-file -e "origin/${{ github.base_ref }}:package.json" 2>/dev/null; then
+            exclusions+=(':!.github/workflows/ci.yml' ':!package.json' ':!tsconfig.json' ':!eslint.config.mjs')
+          fi
+          added=$(git diff --numstat "origin/${{ github.base_ref }}...HEAD" -- "${exclusions[@]}" | awk '$1 ~ /^[0-9]+$/ { s += $1 } END { print s + 0 }')
+          echo "Non-test added lines: ${added}" && test "${added}" -lt 400
+      - run: npm ci && npx playwright install --with-deps chromium
+      - run: npm run typecheck && npm run lint && npm test
+      - run: npm run demo && (if [ -f .overhang/demo/run.json ]; then npm run overhang -- replay .overhang/demo/run.json; fi) && npm run verify:demo && npm run scorecard
+      - run: test -z "$(git ls-files .overhang)"

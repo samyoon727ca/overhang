@@ -348,6 +348,8 @@ M1 consists of six small PRs. Each adds fewer than 400 non-test code lines, incl
 
 Create the TypeScript project, MIT license, README, charter, artifact exclusions and automated Ubuntu workflow. Add the local capture boundary, ordinary linked-patch runner, baseline stability check and deterministic fixture. Use handwritten demo patches initially.
 
+*One-time PR 1 exception (owner-approved):* PR 1 excludes its repository bootstrap files (`.github/workflows/ci.yml`, `package.json`, `tsconfig.json`, `eslint.config.mjs`, `LICENSE`, `.gitignore`) from the `< 400` added non-test code line check so `src/**` and `scripts/**` have clean headroom. CI applies the executable bootstrap-file exclusions only when the PR base commit lacks `package.json` (while keeping `LICENSE` and `.gitignore` excluded on all PRs), so PRs 2–6 automatically enforce the strict `< 400` cap including executable configuration.
+
 **Exit criterion** — CI reproduces the four exact widths, verifies conventional stylesheet loading, refuses nonlocal destinations and exits headlessly.
 
 ### PR 2 — Vocabulary, oracle and compiler
