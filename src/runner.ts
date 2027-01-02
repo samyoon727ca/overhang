@@ -1,15 +1,18 @@
 import { chromium, type Browser, type Page, type Response } from 'playwright';
 import { withBrowser, withRoutedPage } from './capture.js';
-import { DEFAULT_VIEWPORT, ENV_CSS, ENV_PATH, extractCssUrls, findReservedRef, isIgnoredRequest, PATCH_PATH, scanHtml, sha256, type Archive, type BoxSnap, type EnvRecord, type StabilityResult, type TrialResult, type Viewport } from './env.js';
+import { DEFAULT_VIEWPORT, ENV_CSS, ENV_PATH, inspectSource, isIgnoredRequest, PATCH_PATH, scanHtml, sha256, type Archive, type BoxSnap, type EnvRecord, type StabilityResult, type TrialResult, type Viewport } from './env.js';
 type Geometry = Pick<TrialResult, 'scrollWidth' | 'clientWidth' | 'boxes'>;
 export function buildEnvRecord(browser: Browser, viewport: Viewport, fonts: string[], animationsDisabled = true): EnvRecord {
   const chromiumRevision = /chromium-(\d+)/.exec(chromium.executablePath())?.[1] ?? browser.version();
   const base = { chromiumVersion: browser.version(), chromiumRevision, platform: process.platform, arch: process.arch, nodeVersion: process.version, viewport, reducedMotion: 'reduce' as const, javaScriptEnabled: false as const, serviceWorkers: 'block' as const, animationsDisabled, fonts };
   return { ...base, envHash: sha256(JSON.stringify(base)) };
 }
-const readSnap = (page: Page, patch: string, reserved: string[], checkNav: boolean, stripEnvCss?: string) => page.evaluate(async ({ patch, env, reserved, checkNav, stripEnvCss }) => {
-  if (stripEnvCss) { const s = new CSSStyleSheet(); s.replaceSync(stripEnvCss); document.adoptedStyleSheets = [...document.adoptedStyleSheets, s]; for (const el of document.querySelectorAll('link')) if (el.href === env || el.href === patch) el.remove(); }
-  await document.fonts.ready; document.body?.getBoundingClientRect();
+const readSnap = (page: Page, patch: string, reserved: string[], control?: 'original' | 'patch') => page.evaluate(async ({ patch, env, reserved, control, envCss }) => {
+  if (control) {
+    const sheet = new CSSStyleSheet(); sheet.replaceSync(envCss); document.adoptedStyleSheets = [sheet];
+    for (const el of document.querySelectorAll('link')) if (el.href === env || (control === 'original' && el.href === patch)) el.remove();
+  }
+  document.body?.getBoundingClientRect(); await document.fonts.ready;
   const boxes: BoxSnap[] = [], stack: Array<[Element, string]> = [[document.documentElement, 'html[0]']];
   let animationsDisabled = !document.getAnimations().length && !document.querySelector('svg animate,svg animateTransform,svg animateMotion,svg set'), envLinks = 0, patchLinks = 0, extraReserved = false;
   while (stack.length) {
@@ -23,68 +26,71 @@ const readSnap = (page: Page, patch: string, reserved: string[], checkNav: boole
   const sheets = Array.from(document.styleSheets), ss: CSSStyleSheet[] = [...sheets];
   while (ss.length) { const sh = ss.pop()!; try { for (const rule of sh.cssRules) if (rule instanceof CSSImportRule) { if (reserved.includes((rule.styleSheet?.href ?? new URL(rule.href, sh.href ?? location.href).href).split('#', 1)[0] ?? '')) extraReserved = true; if (rule.styleSheet) ss.push(rule.styleSheet); } } catch { /* cross-origin */ } }
   const root = document.scrollingElement, last = sheets.at(-1), nav = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined, pe = performance.getEntriesByType('resource').find(e => e.name === patch) as PerformanceResourceTiming | undefined;
-  return { scrollWidth: root?.scrollWidth ?? -1, clientWidth: root?.clientWidth ?? -1, boxes, fontsReady: document.fonts.status === 'loaded', animationsDisabled, patchIsFinalSheet: last?.ownerNode instanceof HTMLLinkElement && last.href === patch, envLoaded: sheets.some(s => s.ownerNode instanceof HTMLLinkElement && s.href === env), reservedClean: !extraReserved && envLinks === 1 && patchLinks === 1, linkedBeforeLoad: !checkNav || Boolean(nav && pe && nav.loadEventStart > 0 && pe.startTime < nav.loadEventStart && pe.responseEnd <= nav.loadEventEnd) };
-}, { patch, env: new URL(ENV_PATH, patch).href, reserved, checkNav, stripEnvCss });
-async function measureSettled(page: Page, patch: string, reserved: string[], checkNav: boolean) {
-  let snap = await readSnap(page, patch, reserved, checkNav);
+  return { scrollWidth: root?.scrollWidth ?? -1, clientWidth: root?.clientWidth ?? -1, boxes,
+    fontsReady: document.fonts.status === 'loaded', animationsDisabled, patchIsFinalSheet: last?.ownerNode instanceof HTMLLinkElement && last.href === patch,
+    envLoaded: sheets.some(s => s.ownerNode instanceof HTMLLinkElement && s.href === env), reservedClean: !extraReserved && envLinks === 1 && patchLinks === 1,
+    linkedBeforeLoad: Boolean(nav && pe && nav.loadEventStart > 0 && pe.startTime < nav.loadEventStart && pe.responseEnd <= nav.loadEventEnd) };
+}, { patch, env: new URL(ENV_PATH, patch).href, reserved, control, envCss: ENV_CSS });
+async function measureSettled(page: Page, patch: string, reserved: string[], control?: 'original' | 'patch') {
+  let snap = await readSnap(page, patch, reserved, control);
   for (let samples = 0; samples < 4; samples++) {
     await new Promise(resolve => setTimeout(resolve, 25)); await page.screenshot({ clip: { x: 0, y: 0, width: 1, height: 1 } });
-    const next = await readSnap(page, patch, reserved, checkNav);
+    const next = await readSnap(page, patch, reserved);
     if (snap.fontsReady && next.fontsReady && !compareSnapshots(snap, next, 0)) return { snap: next, settled: true };
     snap = next;
   }
   return { snap, settled: false };
 }
 async function replacePatchLink(page: Page, prev: string, next: string) {
-  await page.evaluate(({ prev, next }) => { const cur = Array.from(document.querySelectorAll('link')).filter(el => el.href === prev).at(-1), link = Object.assign(document.createElement('link'), { rel: 'stylesheet', href: next }); if (cur) cur.replaceWith(link); else (document.head ?? document.documentElement).append(link); }, { prev, next });
+  await page.evaluate(({ prev, next }) => document.querySelector(`link[href="${prev}"]`)?.replaceWith(Object.assign(document.createElement('link'), { rel: 'stylesheet', href: next })), { prev, next });
   for (let i = 0; i < 30; i++, await new Promise(resolve => setTimeout(resolve, 25))) if (await page.evaluate(url => Array.from(document.styleSheets).some(s => s.href === url), next)) return;
 }
 async function replay(browser: Browser, archive: Archive, css: string, viewport: Viewport, cycle: boolean) {
   const entryUrl = archive.entryOrigin + archive.entryPath, envUrl = archive.entryOrigin + ENV_PATH, patchUrl = archive.entryOrigin + PATCH_PATH, noopUrl = patchUrl + '?noop';
   const known = new Set(archive.blocked.map(b => b.url)), missing = archive.blocked[0], reserved = [patchUrl, noopUrl, envUrl];
   const checkEntry = (raw: string, entry: Archive['entries'][string], dest?: string) => {
-    const ct = String(entry.headers?.['content-type'] ?? ''), loc = entry.headers?.location, text = entry.body.toString('utf8');
-    let hit = typeof loc === 'string' ? findReservedRef([loc], raw, reserved) : undefined;
-    if (!hit && (dest === 'style' || /css/i.test(ct) || raw.endsWith('.css'))) hit = findReservedRef(extractCssUrls(text), raw, reserved);
-    else if (!hit && (raw === entryUrl || /html|xml|svg/i.test(ct))) {
-      const h = scanHtml(text); let base = raw; if (h.baseHref) try { base = new URL(h.baseHref, raw).href; } catch { /* ignore */ }
-      hit = findReservedRef([...h.urls, ...h.styles.flatMap(extractCssUrls)], base, reserved);
-      for (const doc of h.srcdocs) { const sh = scanHtml(doc); hit ??= findReservedRef([...sh.urls, ...sh.styles.flatMap(extractCssUrls)], raw, reserved, 1); }
-    }
-    return hit;
+    const type = String(entry.headers?.['content-type']), location = entry.headers?.location;
+    if (entry.status >= 300 && entry.status < 400 && typeof location === 'string' && URL.canParse(location, raw)) return reserved.find(u => u === new URL(location, raw).href.split('#')[0]);
+    const isCss = dest === 'style' || /css/i.test(type) || raw.endsWith('.css');
+    if (isCss || raw === entryUrl || /html|xml|svg/i.test(type)) return inspectSource(entry.body, isCss, raw, reserved);
   };
   let collision = reserved.find(url => url in archive.entries || known.has(url)), inNoop = false, navDone = false, currentPatch = patchUrl, loadedDuringNav = false, response: Response | undefined;
-  for (const url of Object.keys(archive.entries)) { const entry = Object.getOwnPropertyDescriptor(archive.entries, url)?.value as Archive['entries'][string] | undefined; if (entry) collision ??= checkEntry(url, entry); }
+  for (const [url, { value }] of Object.entries(Object.getOwnPropertyDescriptors(archive.entries))) if (value) collision ??= checkEntry(url, value);
   const unexpected = new Set<string>(), served = new Set<string>(), ignored: string[] = [], fonts = new Set<string>();
   return withRoutedPage(browser, viewport, async (raw, _signal, dest) => {
     const url = new URL(raw), same = url.origin === archive.entryOrigin;
     if (!collision && dest === 'style' && !served.has(raw) && (inNoop ? raw === noopUrl : raw === envUrl || raw === patchUrl)) { served.add(raw); return { status: 200, headers: { 'content-type': 'text/css' }, body: raw === envUrl ? ENV_CSS : css }; }
     if (raw !== entryUrl && same && isIgnoredRequest(url)) { ignored.push(url.pathname + url.search); return { status: 204 }; }
-    if (raw in archive.entries) {
-      const entry = archive.entries[raw]!; collision ??= checkEntry(raw, entry, dest);
-      if (!collision && raw === entryUrl && dest === 'document') {
-        const html = entry.body.toString('utf8'), { injectPos } = scanHtml(html), links = `<link rel="stylesheet" href="${envUrl}" /><link rel="stylesheet" href="${patchUrl}" />`;
-        const headers = Object.fromEntries(Object.entries(entry.headers ?? {}).filter(([k]) => k.toLowerCase() !== 'content-length'));
-        return { ...entry, headers, body: Buffer.from(html.slice(0, injectPos) + links + html.slice(injectPos), 'utf8') };
-      }
-      return entry;
-    }
-    if (!known.has(raw)) unexpected.add(raw);
+    const entry = archive.entries[raw];
+    if (!entry) { if (!known.has(raw)) unexpected.add(raw); return; }
+    collision ??= checkEntry(raw, entry, dest);
+    if (collision || raw !== entryUrl || dest !== 'document') return entry;
+    // Latin-1 maps each original byte to one index, including non-UTF-8 documents.
+    const html = entry.body.toString('latin1').replace(/^\xef\xbb\xbf/, '   '), { injectPos } = scanHtml(html);
+    const links = `<link rel="stylesheet" href="${envUrl}" /><link rel="stylesheet" href="${patchUrl}" />`;
+    const headers = Object.fromEntries(Object.entries(entry.headers ?? {}).filter(([k]) => k.toLowerCase() !== 'content-length'));
+    return { ...entry, headers, body: Buffer.concat([entry.body.subarray(0, injectPos), Buffer.from(links), entry.body.subarray(injectPos)]) };
   }, async page => {
     page.on('response', res => { if (!collision && res.url() === currentPatch) { response = res; if (!inNoop) loadedDuringNav = !navDone; } else if (res.ok() && res.request().resourceType() === 'font') fonts.add(res.url()); });
     page.on('requestfailed', req => { const u = new URL(req.url()); if (!known.has(req.url()) && !(u.origin === archive.entryOrigin && (isIgnoredRequest(u) || (!collision && reserved.includes(req.url()))))) unexpected.add(req.url()); });
     await page.goto(entryUrl + archive.fragment, { timeout: 8000 }); navDone = true;
     const build = async (noop = false): Promise<TrialResult> => {
-      const href = noop ? noopUrl : patchUrl, { snap, settled } = await measureSettled(page, href, reserved, !noop);
+      const href = noop ? noopUrl : patchUrl, { snap, settled } = await measureSettled(page, href, reserved);
       const patchSha256 = sha256(css), loadedPatchSha256 = await response?.body().then(sha256, () => null) ?? null;
       const reason = unexpected.size ? `Unexpected replay request(s): ${[...unexpected].join(', ')}` : collision ? `Reserved stylesheet URL collision: ${collision}` : missing ? `Incomplete capture: unavailable ${missing.resourceType} ${missing.url}`
         : response?.url() !== href || !snap.patchIsFinalSheet || !snap.reservedClean || (!noop && (!loadedDuringNav || !snap.linkedBeforeLoad)) || loadedPatchSha256 !== patchSha256 ? 'Patch link verification failed'
         : !snap.envLoaded ? 'Environment stylesheet unavailable' : !settled ? 'Layout did not settle' : !snap.animationsDisabled ? 'Animations or transitions active' : snap.scrollWidth < 0 ? 'Root scrolling element unavailable' : undefined;
-      return { ...snap, status: reason ? 'unstable' : 'ok', reason, patchSha256, loadedPatchHref: response?.url() ?? null, loadedPatchSha256, archiveSha256: archive.archiveSha256, env: buildEnvRecord(browser, viewport, [...fonts].sort(), snap.animationsDisabled), unexpectedRequests: [...unexpected], blockedRequests: archive.blocked, ignoredRequests: [...ignored] };
+      return { ...snap, status: reason ? 'unstable' : 'ok', reason, patchSha256, loadedPatchHref: response?.url() ?? null, loadedPatchSha256,
+        archiveSha256: archive.archiveSha256, env: buildEnvRecord(browser, viewport, [...fonts].sort(), snap.animationsDisabled),
+        unexpectedRequests: [...unexpected], blockedRequests: archive.blocked, ignoredRequests: [...ignored] };
     };
-    let trial = await build(), noopCycle: TrialResult | undefined;
+    const trial = await build(); let noopCycle: TrialResult | undefined;
     if (cycle && trial.status === 'ok') { inNoop = true; currentPatch = noopUrl; response = undefined; await replacePatchLink(page, patchUrl, noopUrl); noopCycle = await build(true); }
-    if (!css && trial.status === 'ok') { const drift = compareSnapshots(trial, await readSnap(page, currentPatch, reserved, false, ENV_CSS), 0.1); if (drift) { trial = { ...trial, status: 'unstable', reason: `Instrumentation altered layout: ${drift}` }; noopCycle = undefined; } }
+    if (trial.status === 'ok') {
+      const control = await measureSettled(page, currentPatch, reserved, css ? 'patch' : 'original');
+      const drift = !control.settled ? 'Layout did not settle' : compareSnapshots(trial, control.snap);
+      if (drift || unexpected.size) return { trial: { ...trial, status: 'unstable' as const, reason: `Instrumentation altered layout: ${drift ?? 'unexpected request'}`, unexpectedRequests: [...unexpected] }, noopCycle: undefined };
+    }
     return { trial, noopCycle };
   });
 }

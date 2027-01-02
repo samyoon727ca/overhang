@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -6,7 +7,7 @@ import path from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Browser } from 'playwright';
 import { captureTarget, launchIsolatedBrowser, startLocalStaticServer } from '../src/capture.js';
-import { ambiguousSource, isIgnoredRequest, validateLoopbackUrl } from '../src/env.js';
+import { ambiguousSource, isIgnoredRequest, openConfinedFile, validateLoopbackUrl } from '../src/env.js';
 import { runFreshTrial } from '../src/runner.js';
 
 function rawHttpStatus(port: number, rawRequestPath: string, method = 'GET'): Promise<number> {
@@ -25,6 +26,17 @@ function rawHttpStatus(port: number, rawRequestPath: string, method = 'GET'): Pr
 }
 
 describe('authority checks before browser URL normalization', () => {
+  it('bounds scanning of unfinished tags in HTML and CSS comments', () => {
+    // A synchronous regexp hang prevents even Vitest timers from firing in the same process.
+    const output = execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+      import { ambiguousSource, scanHtml } from './src/env.ts';
+      const tag = '<link ' + 'x'.repeat(100000);
+      console.log(ambiguousSource(Buffer.from('/* ' + tag + ' */'), true));
+      console.log(ambiguousSource(Buffer.from(tag), false), scanHtml(tag).urls.length);
+    `], { encoding: 'utf8', timeout: 3000 });
+    expect(output.trim()).toBe('false\nfalse 0');
+  });
+
   it.each([
     'http://127.1:5173',
     '//0177.0.0.1',
@@ -61,6 +73,7 @@ describe('authority checks before browser URL normalization', () => {
     const safeCssB64 = Buffer.from('body{margin:0}').toString('base64');
 
     expect(ambiguousSource(Buffer.from(`<link rel="stylesheet" href="data:text/css;base64,${evilB64}">`))).toBe(true);
+    expect(ambiguousSource(Buffer.from(`<link rel=stylesheet data-note=a\u00a0href href="data:text/css;base64,${evilB64}">`))).toBe(true);
     expect(ambiguousSource(Buffer.from(`<p title=a'b><link rel="stylesheet" href="data:text/css;base64,${evilB64}"><p>it's</p>`))).toBe(true);
     expect(ambiguousSource(Buffer.from(`<link rel=stylesheet href=data:text/css;charset=utf-8;base64,${evilB64}>`))).toBe(true);
     expect(ambiguousSource(Buffer.from(`<link rel="stylesheet" href="data:text/css,@import%20%22http://127.1:5173/evil.css%22;">`))).toBe(true);
@@ -76,6 +89,45 @@ describe('authority checks before browser URL normalization', () => {
     expect(ambiguousSource(Buffer.from(`<img src="data:image/png;base64,iVBORw0KGgo=">`))).toBe(false);
     expect(ambiguousSource(Buffer.from(`<link rel="stylesheet" href="data:text/css;base64,${safeCssB64}">`))).toBe(false);
     expect(ambiguousSource(Buffer.from(`<link rel="stylesheet" href="data:text/css,div{width:100%}">`))).toBe(false);
+  });
+});
+
+describe('pinned document directory', () => {
+  it.each(['directory', 'symlink'])('rejects a replacement %s even at the original absolute path', replacement => {
+    const parent = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'overhang-root-')));
+    const root = path.join(parent, 'doc');
+    fs.mkdirSync(root);
+    const fd = fs.openSync(root, fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    try {
+      fs.renameSync(root, path.join(parent, 'original'));
+      if (replacement === 'directory') fs.mkdirSync(root);
+      else fs.symlinkSync(parent, root);
+      fs.writeFileSync(path.join(root, 'index.html'), 'outside');
+      expect(openConfinedFile(root, fd, '/')).toEqual({ ok: false, status: 403 });
+    } finally {
+      fs.closeSync(fd);
+      fs.rmSync(parent, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses to serve outside bytes after the root is swapped between HTTP requests', async () => {
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'overhang-root-'));
+    const root = path.join(parent, 'doc');
+    fs.mkdirSync(root);
+    fs.writeFileSync(path.join(root, 'index.html'), 'inside');
+    fs.writeFileSync(path.join(parent, 'index.html'), 'outside');
+    const server = await startLocalStaticServer(root);
+    try {
+      expect(await (await fetch(server.url)).text()).toBe('inside');
+      fs.renameSync(root, path.join(parent, 'original'));
+      fs.symlinkSync(parent, root);
+      const response = await fetch(server.url);
+      expect(response.status).toBe(403);
+      expect(await response.text()).toBe('');
+    } finally {
+      await server.close();
+      fs.rmSync(parent, { recursive: true, force: true });
+    }
   });
 });
 
@@ -421,6 +473,7 @@ describe('local capture boundary and isolation (real Chromium, zero remote conta
     const nestedB64 = Buffer.from(`@import "data:text/css;base64,${evilB64}";`).toString('base64');
     const cases: Array<[string, Record<string, { ct: string; body: string }>]> = [
       ['base64 link stylesheet', { '/': { ct: 'text/html', body: `<!doctype html><link rel="stylesheet" href="data:text/css;base64,${evilB64}"><p>test</p>` } }],
+      ['nonbreaking space in bare attribute', { '/': { ct: 'text/html; charset=utf-8', body: `<!doctype html><link rel=stylesheet data-note=a\u00a0href href="data:text/css;base64,${evilB64}"><p>test</p>` } }],
       ['percent-encoded link stylesheet', { '/': { ct: 'text/html', body: `<!doctype html><link rel="stylesheet" href="data:text/css,@import%20%22http://127.1:${destPort}/secret.css%22;"><p>test</p>` } }],
       ['external stylesheet importing data: stylesheet', {
         '/': { ct: 'text/html', body: '<!doctype html><link rel="stylesheet" href="/style.css"><p>test</p>' },

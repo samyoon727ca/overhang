@@ -16,16 +16,18 @@ async function listen(server: http.Server) {
   return { port, url: `http://127.0.0.1:${port}`, close: () => new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }) };
 }
 export function startLocalStaticServer(rootDir: string) {
-  const root = fs.realpathSync(rootDir);
-  return listen(http.createServer((req, res) => {
+  const root = fs.realpathSync(rootDir), fd = fs.openSync(root, fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  const server = http.createServer((req, res) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') return void res.writeHead(405).end();
-    const file = openConfinedFile(root, (req.url ?? '/').split(/[?#]/, 1)[0] ?? '/');
+    const file = openConfinedFile(root, fd, (req.url ?? '/').split(/[?#]/, 1)[0] ?? '/');
     if (!file.ok) return void res.writeHead(file.status).end();
     try {
       const bytes = req.method === 'HEAD' ? undefined : fs.readFileSync(file.fd);
       res.writeHead(200, { 'content-type': MIME[path.extname(file.filePath).toLowerCase()] ?? 'application/octet-stream' }).end(bytes);
     } catch { res.writeHead(500).end(); } finally { fs.closeSync(file.fd); }
-  }));
+  });
+  server.once('close', () => fs.closeSync(fd));
+  return listen(server).catch(err => { fs.closeSync(fd); throw err; });
 }
 // Browser redirects stay inside this proxy, including hops Playwright routes cannot intercept.
 export async function withRoutedPage<T>(browser: Browser, viewport: Viewport, respond: (url: string, signal: AbortSignal, destination?: string) => Promise<Reply | undefined>, run: (page: Page) => Promise<T>): Promise<T> {
@@ -72,7 +74,7 @@ export async function captureTarget(target: string, opts: { browser?: Browser; v
         if (!/^(?:identity)?$/i.test(reply.headers['content-encoding'] ?? '')) throw new Error('Compressed resources are unsupported');
         const next = reply.headers.location?.trim();
         if ([301, 302, 303, 307, 308].includes(reply.status) && next) await validateLoopbackUrl(redirectUrl(next, url), opts.lookup);
-        else if (['document', 'iframe', 'frame', 'object', 'embed', 'style'].includes(destination ?? '') || /html|css|xml|svg/i.test(reply.headers['content-type'] ?? '')) unsafe ||= ambiguousSource(reply.body);
+        else if (['document', 'iframe', 'frame', 'object', 'embed', 'style'].includes(destination ?? '') || /html|css|xml|svg/i.test(reply.headers['content-type'] ?? '')) unsafe ||= ambiguousSource(reply.body, destination === 'style');
         const headers = Object.fromEntries(replayHeaders.flatMap(name => reply.headers[name] === undefined ? [] : [[name, reply.headers[name]]]));
         return entries[raw] = { ...reply, headers, sha256: sha256(reply.body) };
       } catch (err) { failures.set(raw, String(err)); }

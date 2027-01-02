@@ -24,6 +24,59 @@ describe('faithful archived rendering in Chromium', () => {
   beforeAll(async () => { browser = await launchIsolatedBrowser(); }, 30_000);
   afterAll(async () => { await browser?.close(); });
 
+  it('preserves Windows-1252 bytes on both sides of the injected stylesheet links', async () => {
+    const html = Buffer.from('<!doctype html><title>café</title><link rel=stylesheet href="/theme.css"><body><div class="café">Wide</div>', 'latin1');
+    const address = await serve((req, res) => {
+      if (req.url === '/theme.css') {
+        return res.writeHead(200, { 'content-type': 'text/css; charset=utf-8' }).end('body{margin:0}.café{width:612px}');
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=windows-1252' }).end(html);
+    });
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, javaScriptEnabled: false });
+    try {
+      await page.goto(address.origin);
+      const original = await page.evaluate(() => document.documentElement.scrollWidth);
+      expect(original).toBe(612);
+      const archive = await captureTarget(address.origin, { browser });
+      expect(archive.entries[address.origin + '/']?.body).toEqual(html);
+      const stable = await checkBaselineStability(archive, { browser });
+      expect(stable.status, stable.reason).toBe('stable');
+      expect(stable.baseline.scrollWidth).toBe(original);
+      expect(stable.noopCycle?.scrollWidth).toBe(original);
+      expect(stable.secondBaseline?.scrollWidth).toBe(original);
+    } finally {
+      await page.close();
+      await address.close();
+    }
+  });
+
+  it('abstains when the extra environment link masks a minimum width only after patching', async () => {
+    const patchCss = 'div { max-width: 100% }';
+    const address = await serve((req, res) => {
+      if (req.url === '/single.css') return res.writeHead(200, { 'content-type': 'text/css' }).end(patchCss);
+      const link = req.url === '/control' ? '<link rel="stylesheet" href="/single.css">' : '';
+      res.writeHead(200, { 'content-type': 'text/html' }).end(`<!doctype html><body><style>
+        body { margin: 0 } div { width: 612px } div:nth-child(-n+3) { min-width: 612px }
+      </style>${link}<div>Wide</div>`);
+    });
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, javaScriptEnabled: false });
+    try {
+      await page.goto(address.origin + '/control');
+      expect(await page.evaluate(() => document.styleSheets[1]?.href)).toBe(address.origin + '/single.css');
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(612);
+      const archive = await captureTarget(address.origin, { browser });
+      const baseline = await checkBaselineStability(archive, { browser });
+      expect(baseline.status, baseline.reason).toBe('stable');
+      expect(baseline.baseline.scrollWidth).toBe(612);
+      const patched = await runFreshTrial(archive, { browser, patchCss });
+      expect(patched.status).toBe('unstable');
+      expect(patched.reason).toMatch(/Instrumentation altered layout: Root width drift/);
+    } finally {
+      await page.close();
+      await address.close();
+    }
+  });
+
   it('preserves the HTTP origin, CSP and stylesheet redirect hops during offline replay', async () => {
     const files = fs.mkdtempSync(path.join(os.tmpdir(), 'overhang-replay-'));
     const address = await serve((req, res) => {
